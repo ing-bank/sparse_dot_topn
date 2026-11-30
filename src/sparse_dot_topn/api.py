@@ -276,7 +276,11 @@ def sp_matmul_topn(
 
     # handle threshold
     if threshold is not None:
-        threshold = int(np.rint(threshold)) if np.issubdtype(A.data.dtype, np.integer) else float(threshold)
+        if np.issubdtype(A.data.dtype, np.integer):
+            # An integer exceeds a real threshold exactly when it exceeds its floor.
+            threshold = int(threshold) if isinstance(threshold, (int, np.integer)) else int(np.floor(threshold))
+        else:
+            threshold = float(threshold)
 
     # basic check. if A or B are all zeros matrix, return all zero matrix directly
     if A.indices.size == 0 or B.indices.size == 0:
