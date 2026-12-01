@@ -106,6 +106,20 @@ def test_sp_matmul_topn_threshold(rng, dtype):
     assert C.data.size < C_ref.data.size
 
 
+@pytest.mark.parametrize("dtype", [np.int32, np.int64])
+@pytest.mark.parametrize(
+    ("threshold", "expected_columns", "expected_values"), [(0.75, [3, 2], [2, 1]), (-1.25, [3, 2, 1], [2, 1, -1])]
+)
+def test_sp_matmul_topn_fractional_threshold_with_integer_data(dtype, threshold, expected_columns, expected_values):
+    A = sparse.csr_matrix([[1]], dtype=dtype)
+    B = sparse.csr_matrix([[-2, -1, 1, 2]], dtype=dtype)
+
+    C = sp_matmul_topn(A, B, top_n=3, threshold=threshold, sort=True)
+
+    np.testing.assert_array_equal(C.indices, expected_columns)
+    np.testing.assert_array_equal(C.data, expected_values)
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32, np.int64])
 def test_sp_matmul_topn_idx_dtype(rng, dtype):
     A = sparse.random(100, 100, density=0.1, format="csr", dtype=dtype, random_state=rng)
