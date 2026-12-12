@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 #pragma once
+#include <cstring>
 #include <vector>
 
 #include <sparse_dot_topn/common.hpp>
@@ -94,12 +95,14 @@ void sp_matmul(
     const idxT* __restrict B_indptr,
     const idxT* __restrict B_indices,
     eT* __restrict C_data,
+    idxT* __restrict C_indptr,
     idxT* __restrict C_indices
 ) {
     std::vector<idxT> next(ncols, -1);
     std::vector<eT> sums(ncols, 0);
 
     idxT nnz = 0;
+    C_indptr[0] = 0;
 
     for (idxT i = 0; i < nrows; i++) {
         idxT head = -2;
@@ -139,6 +142,7 @@ void sp_matmul(
             next[temp] = -1;  // clear arrays
             sums[temp] = 0;
         }
+        C_indptr[i + 1] = nnz;
     }
 }
 
@@ -226,6 +230,9 @@ void sp_matmul_mt(
     idxT* __restrict C_indptr,
     idxT* __restrict C_indices
 ) {
+    // Keep structural offsets fixed until every worker has finished writing.
+    std::vector<idxT> row_counts(nrows);
+    idxT emitted = 0;
 #pragma omp parallel num_threads(n_threads) default(none) \
     shared(nrows,                                         \
                ncols,                                     \
@@ -237,12 +244,14 @@ void sp_matmul_mt(
                B_indices,                                 \
                C_data,                                    \
                C_indptr,                                  \
-               C_indices)
+               C_indices,                                 \
+               row_counts,                                \
+               emitted)
     {
         std::vector<idxT> next(ncols, -1);
         std::vector<eT> sums(ncols, 0);
 
-#pragma omp for
+#pragma omp for reduction(+ : emitted)
         for (idxT i = 0; i < nrows; i++) {
             idxT nnz = 0;
             idxT head = -2;
@@ -284,8 +293,30 @@ void sp_matmul_mt(
                 next[temp] = -1;  // clear arrays
                 sums[temp] = 0;
             }
+            row_counts[i] = nnz;
+            emitted += nnz;
         }
     }  // #pragma omp parallel
+
+    if (emitted == C_indptr[nrows]) {
+        return;
+    }
+    // Pack rows left in order. A row can overlap its own destination, but
+    // it cannot reach the next row because its count only decreased or held.
+    idxT write = 0;
+    for (idxT i = 0; i < nrows; i++) {
+        const idxT src = C_indptr[i];
+        const idxT count = row_counts[i];
+        C_indptr[i] = write;
+        if (count != 0 && write != src) {
+            std::memmove(C_data + write, C_data + src, count * sizeof(eT));
+            std::memmove(
+                C_indices + write, C_indices + src, count * sizeof(idxT)
+            );
+        }
+        write += count;
+    }
+    C_indptr[nrows] = write;
 }
 #endif  // SDTN_OMP_ENABLED
 }  // namespace sdtn::core
