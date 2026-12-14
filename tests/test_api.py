@@ -33,6 +33,28 @@ def test_sp_matmul_nthreads(rng, dtype):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32, np.int64])
+@pytest.mark.parametrize("n_threads", [1, 2] if _has_openmp_support else [1])
+@pytest.mark.parametrize("func", [sp_matmul, sp_matmul_topn])
+def test_sp_matmul_cancelled_sums(dtype, n_threads, func):
+    # Row 0 disappears and row 1 loses one entry. Row 2 moves two slots
+    # to the left, so its source and destination overlap.
+    cases = [
+        ([[1, -1, 0], [1, -1, 1], [1, 1, 1]], [[1, 0, 0, 0], [1, 0, 0, 0], [0, 5, 6, 7]], [0, 0, 3, 7]),
+        ([[1, -1]], [[1, 2], [1, 2]], [0, 0]),
+    ]
+    for a_vals, b_vals, expected_indptr in cases:
+        A = sparse.csr_matrix(a_vals, dtype=dtype)
+        B = sparse.csr_matrix(b_vals, dtype=dtype)
+        # An unsorted full-width request without a threshold delegates to sp_matmul.
+        kwargs = {"top_n": B.shape[1]} if func is sp_matmul_topn else {}
+        C = func(A, B, n_threads=n_threads, **kwargs)
+        np.testing.assert_array_equal(C.indptr, expected_indptr)
+        _assert_array_equal(C.toarray(), A.dot(B).toarray())
+        assert C.nnz == expected_indptr[-1]
+        assert not np.any(C.data == 0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32, np.int64])
 def test_sp_matmul_topn_default(rng, dtype):
     A = sparse.random(100, 100, density=0.1, format="csr", dtype=dtype, random_state=rng)
     B = sparse.random(100, 100, density=0.1, format="csr", dtype=dtype, random_state=rng)

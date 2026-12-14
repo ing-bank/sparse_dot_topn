@@ -63,8 +63,10 @@ inline nb::tuple sp_matmul(
         B_indptr.data(),
         B_indices.data(),
         C_data,
+        C_indptr,
         C_indices
     );
+    result_size = C_indptr[nrows];
     return nb::make_tuple(
         to_nbvec<eT>(C_data, result_size),
         to_nbvec<idxT>(C_indices, result_size),
@@ -113,6 +115,7 @@ inline nb::tuple sp_matmul_mt(
         C_indptr,
         C_indices
     );
+    result_size = C_indptr[nrows];
     return nb::make_tuple(
         to_nbvec<eT>(C_data, result_size),
         to_nbvec<idxT>(C_indices, result_size),
