@@ -46,13 +46,17 @@ inline idxT sp_matmul_topn_size(
         idxT row_nnz = 0;
         idxT A_cidx_start = A_indptr[i];
         idxT A_cidx_end = A_indptr[i + 1];
-        for (idxT A_cidx = A_cidx_start; A_cidx < A_cidx_end; ++A_cidx) {
+        // Only the capped structural count contributes to the reservation.
+        for (idxT A_cidx = A_cidx_start; A_cidx < A_cidx_end && row_nnz < top_n;
+             ++A_cidx) {
             idxT j = A_indices[A_cidx];
             for (idxT kk = B_indptr[j]; kk < B_indptr[j + 1]; ++kk) {
                 idxT k = B_indices[kk];
                 if (mask[k] != i) {
                     mask[k] = i;
-                    row_nnz++;
+                    if (++row_nnz == top_n) {
+                        break;
+                    }
                 }
             }
         }

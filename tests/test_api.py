@@ -403,3 +403,17 @@ def test_int_float_mix_raises(rng, func):
     kwargs = {"top_n": 5} if func is sp_matmul_topn else {}
     with pytest.raises(TypeError):
         func(A, B, **kwargs)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32, np.int64])
+def test_sp_matmul_topn_sizing_early_stop(dtype):
+    # The first list fills the reservation. The next cancels the leading
+    # value and introduces a new maximum. Later rows touch 4, 2 and 0 columns.
+    A = sparse.csr_matrix([[1, 1], [1, 0], [0, 1], [0, 0]], dtype=dtype)
+    B = sparse.csr_matrix([[5, 4, 3, 2, 0], [-5, 0, 0, 0, 100]], dtype=dtype)
+
+    C = sp_matmul_topn(A, B, top_n=3, threshold=None, sort=True, n_threads=1)
+
+    expected = np.array([[0, 4, 3, 0, 100], [5, 4, 3, 0, 0], [-5, 0, 0, 0, 100], [0, 0, 0, 0, 0]], dtype=dtype)
+    _assert_array_equal(C.toarray(), expected)
+    _assert_array_equal(C.indptr, [0, 3, 6, 8, 8])
