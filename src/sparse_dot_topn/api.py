@@ -363,16 +363,21 @@ def zip_sp_matmul_topn(top_n: int, C_mats: list[csr_matrix]) -> csr_matrix:
         msg = "Each `C` in `C_mats` should have the same number of rows."
         raise ValueError(msg)
 
+    # the result can't have more elements than `C_mats` combined, which is often far less than `nrows * top_n`.
+    Z_max_nnz = min(nrows * top_n, sum(int(x[-1]) for x in indptr))
+    total_cols = sum(ncols)
+
     # the extension requires a single index dtype for all matrices
     idx_dtype = np.result_type(*indptr, *indices)
+    if max(Z_max_nnz, total_cols) > np.iinfo(idx_dtype).max:
+        idx_dtype = np.dtype("int64")
     indptr = [x.astype(idx_dtype, copy=False) for x in indptr]
     indices = [x.astype(idx_dtype, copy=False) for x in indices]
     ncols = np.asarray(ncols, idx_dtype)
-    total_cols = ncols.sum()
 
     return csr_matrix(
         _core.zip_sp_matmul_topn(
-            top_n=top_n, Z_max_nnz=nrows * top_n, nrows=nrows, B_ncols=ncols, data=data, indptr=indptr, indices=indices
+            top_n=top_n, Z_max_nnz=Z_max_nnz, nrows=nrows, B_ncols=ncols, data=data, indptr=indptr, indices=indices
         ),
         shape=(nrows, total_cols),
     )
