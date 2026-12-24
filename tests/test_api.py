@@ -284,6 +284,31 @@ def test_zip_sp_matmul_topn_empty():
         zip_sp_matmul_topn(top_n=10, C_mats=[])
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32, np.int64])
+@pytest.mark.parametrize("sort", [True, False])
+@pytest.mark.parametrize("threshold", [None, 0])
+def test_sp_matmul_topn_zero(rng, dtype, sort, threshold):
+    A = (10 * sparse.random(20, 50, density=0.5, format="csr", random_state=rng)).astype(dtype)
+    B = (10 * sparse.random(50, 30, density=0.5, format="csr", random_state=rng)).astype(dtype)
+    C = sp_matmul_topn(A, B, top_n=0, sort=sort, threshold=threshold)
+    assert C.shape == (20, 30)
+    assert C.dtype == dtype
+    assert C.nnz == 0
+
+    C_zip = zip_sp_matmul_topn(top_n=0, C_mats=[A, A])
+    assert C_zip.shape == (20, 100)
+    assert C_zip.dtype == dtype
+    assert C_zip.nnz == 0
+
+
+def test_topn_negative_raises(rng):
+    A = sparse.random(20, 20, density=0.5, format="csr", random_state=rng)
+    with pytest.raises(ValueError, match="non-negative"):
+        sp_matmul_topn(A, A, top_n=-1)
+    with pytest.raises(ValueError, match="non-negative"):
+        zip_sp_matmul_topn(top_n=-1, C_mats=[A, A])
+
+
 def test_zip_sp_matmul_topn_mixed_index_dtypes(rng):
     A = sparse.random(20, 50, density=0.2, format="csr", random_state=rng)
     B = sparse.random(30, 50, density=0.2, format="csr", random_state=rng)
