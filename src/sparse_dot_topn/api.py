@@ -218,11 +218,16 @@ def sp_matmul_topn(
 
     Throws:
         TypeError: when A, B are not trivially convertable to a `CSR matrix`
+        ValueError: when `top_n` is negative
 
     Returns:
         C: result matrix
 
     """
+    if top_n < 0:
+        msg = f"`top_n` must be non-negative, got {top_n}."
+        raise ValueError(msg)
+
     n_threads: int = n_threads or 1
     if n_threads < 0:
         n_threads = _N_CORES
@@ -282,8 +287,8 @@ def sp_matmul_topn(
         else:
             threshold = float(threshold)
 
-    # basic check. if A or B are all zeros matrix, return all zero matrix directly
-    if A.indices.size == 0 or B.indices.size == 0:
+    # basic check. if A or B are all zeros matrix or no results are retained, return all zero matrix directly
+    if top_n == 0 or A.indices.size == 0 or B.indices.size == 0:
         C_indptr = np.zeros(A_nrows + 1, dtype=idx_dtype)
         C_indices = np.zeros(1, dtype=idx_dtype)
         C_data = np.zeros(1, dtype=A.dtype)
@@ -333,8 +338,12 @@ def zip_sp_matmul_topn(top_n: int, C_mats: list[csr_matrix]) -> csr_matrix:
 
     Raises:
         TypeError: when not all elements of `C_mats` is a csr_matrix or trivially convertable
-        ValueError: when not all elements of `C_mats` has the same number of rows
+        ValueError: when `top_n` is negative or not all elements of `C_mats` has the same number of rows
     """
+    if top_n < 0:
+        msg = f"`top_n` must be non-negative, got {top_n}."
+        raise ValueError(msg)
+
     if len(C_mats) == 0:
         msg = "`C_mats` must contain at least one matrix."
         raise ValueError(msg)
@@ -362,6 +371,10 @@ def zip_sp_matmul_topn(top_n: int, C_mats: list[csr_matrix]) -> csr_matrix:
     if not np.all(np.diff(_nrows) == 0):
         msg = "Each `C` in `C_mats` should have the same number of rows."
         raise ValueError(msg)
+
+    # the extension requires room for at least one result
+    if top_n == 0:
+        return csr_matrix((nrows, sum(ncols)), dtype=np.result_type(*data))
 
     # the extension requires a single index dtype for all matrices
     idx_dtype = np.result_type(*indptr, *indices)
