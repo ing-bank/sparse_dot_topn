@@ -4,16 +4,7 @@ import numpy as np
 import psutil
 import pytest
 from scipy import sparse
-
-from sparse_dot_topn import (
-    _has_openmp_support,
-    api,
-    awesome_cossim_topn,
-    sp_matmul,
-    sp_matmul_topn,
-    unchecked,
-    zip_sp_matmul_topn,
-)
+from sparse_dot_topn import _has_openmp_support, api, sp_matmul, sp_matmul_topn, unchecked, zip_sp_matmul_topn
 from sparse_dot_topn.lib import _sparse_dot_topn_core as _core
 
 from ._resources import _assert_array_equal, _assert_smat_equal, _get_topn_elements
@@ -364,12 +355,6 @@ def test_default_n_threads(monkeypatch, physical, logical, expected):
     counts = {False: physical, True: logical}
     monkeypatch.setattr(psutil, "cpu_count", lambda logical=True: counts[logical])
     assert api._default_n_threads() == expected
-
-
-def test_awesome_cossim_topn_test_nnz_max_raises(rng):
-    A = sparse.random(10, 10, density=0.5, format="csr", random_state=rng)
-    with pytest.raises(TypeError, match="awesome_cossim_topn"):
-        awesome_cossim_topn(A, A, ntop=5, test_nnz_max=10)
 
 
 def _mixed_sign_random(rng, m, n, density, dtype):
