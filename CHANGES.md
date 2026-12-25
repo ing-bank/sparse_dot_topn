@@ -4,9 +4,19 @@
 
 ### Changes
 
+BREAK: Remove deprecated awesome_cossim_topn
+BUG: Fix crash in sp_matmul_topn and zip_sp_matmul_topn when top_n is 0
+BUG: Fix 32 bit index overflow in zip_sp_matmul_topn
+BUG: [C++] Preserve CSR row boundaries after exact cancellation
+BUG: [C++] Do not write to the heap when top_n is 0 by @codemaster844 in https://github.com/ing-bank/sparse_dot_topn/pull/176
+ENH: [C++] Stop sizing each sparse product row at top_n distinct columns
+CHG: Preserve fractional thresholds for integer sparse products
+
 DEP: Drop support for CPython 3.9
 DEP: Require numpy >= 1.21.3 and scipy >= 1.7.3, the oldest versions with CPython 3.10 wheels
 PKG: Drop the MacOS x86_64 wheels and the wheels without bundled OpenMP
+CICD: Consolidate GitHub workflows, drop CPython 3.9 and MacOS Intel wheels by @twalen in https://github.com/ing-bank/sparse_dot_topn/pull/169
+CICD: Bump pypa/cibuildwheel from 4.3.5 to 4.4.0 by @dependabot[bot] in https://github.com/ing-bank/sparse_dot_topn/pull/173
 
 ## v1.2.1
 

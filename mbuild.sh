@@ -1,6 +1,6 @@
 cmake -S . -G Ninja -B build \
     -DSKBUILD_PROJECT_NAME="sparse-dot-topn" \
-    -DSKBUILD_PROJECT_VERSION="1.0.0" \
+    -DSKBUILD_PROJECT_VERSION="9.9.9" \
     -DSDTN_MBUILD=ON \
     -DSDTN_CPP_STANDARD=17 \
     -DSDTN_ENABLE_DEVMODE=ON \
