@@ -466,6 +466,24 @@ def test_int_float_mix_raises(rng, func):
         func(A, B, **kwargs)
 
 
+def test_zip_sp_matmul_topn_large_nrows_top_n():
+    # nrows * top_n does not fit in a 32 bit integer, the number of elements does
+    nrows, top_n = 2**20, 2**11
+    C_i = sparse.csr_matrix(([1.0], ([nrows - 1], [top_n - 1])), shape=(nrows, top_n))
+    C = zip_sp_matmul_topn(top_n=top_n, C_mats=[C_i, C_i])
+    assert C.nnz == 2
+    _assert_array_equal(C[nrows - 1].toarray(), sparse.hstack([C_i, C_i]).tocsr()[nrows - 1].toarray())
+
+
+def test_zip_sp_matmul_topn_many_columns():
+    # the last column index of the result does not fit in a 32 bit integer
+    ncols = 2**31 - 1
+    C_i = sparse.csr_matrix(([1.0], [ncols - 1], [0, 1]), shape=(1, ncols))
+    C = zip_sp_matmul_topn(top_n=2, C_mats=[C_i, C_i])
+    assert C.shape == (1, 2 * ncols)
+    _assert_array_equal(np.sort(C.indices), [ncols - 1, 2 * ncols - 1])
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32, np.int64])
 def test_sp_matmul_topn_sizing_early_stop(dtype):
     # The first list fills the reservation. The next cancels the leading

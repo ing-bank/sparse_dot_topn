@@ -353,6 +353,7 @@ def zip_sp_matmul_topn(top_n: int, C_mats: list[csr_matrix]) -> csr_matrix:
     data = []
     indptr = []
     indices = []
+    nnz = 0
     for C in C_mats:
         # check correct type of each C
         if isinstance(C, (coo_matrix, csc_matrix)):
@@ -367,25 +368,34 @@ def zip_sp_matmul_topn(top_n: int, C_mats: list[csr_matrix]) -> csr_matrix:
         data.append(C.data)
         indptr.append(C.indptr)
         indices.append(C.indices)
+        nnz += C.nnz
 
     if not np.all(np.diff(_nrows) == 0):
         msg = "Each `C` in `C_mats` should have the same number of rows."
         raise ValueError(msg)
 
+    # the total can exceed 32 bits even if each number of columns doesn't
+    ncols = np.asarray(ncols, np.int64)
+    total_cols = ncols.sum()
+
     # the extension requires room for at least one result
     if top_n == 0:
-        return csr_matrix((nrows, sum(ncols)), dtype=np.result_type(*data))
+        return csr_matrix((nrows, total_cols), dtype=np.result_type(*data))
+
+    # the result can't have more elements than `C_mats` combined, which is often far less than `nrows * top_n`.
+    Z_max_nnz = min(nrows * top_n, nnz)
 
     # the extension requires a single index dtype for all matrices
     idx_dtype = np.result_type(*indptr, *indices)
+    if max(Z_max_nnz, total_cols) > np.iinfo(idx_dtype).max:
+        idx_dtype = np.dtype("int64")
     indptr = [x.astype(idx_dtype, copy=False) for x in indptr]
     indices = [x.astype(idx_dtype, copy=False) for x in indices]
-    ncols = np.asarray(ncols, idx_dtype)
-    total_cols = ncols.sum()
+    ncols = ncols.astype(idx_dtype, copy=False)
 
     return csr_matrix(
         _core.zip_sp_matmul_topn(
-            top_n=top_n, Z_max_nnz=nrows * top_n, nrows=nrows, B_ncols=ncols, data=data, indptr=indptr, indices=indices
+            top_n=top_n, Z_max_nnz=Z_max_nnz, nrows=nrows, B_ncols=ncols, data=data, indptr=indptr, indices=indices
         ),
         shape=(nrows, total_cols),
     )
