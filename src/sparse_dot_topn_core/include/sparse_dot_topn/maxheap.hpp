@@ -47,6 +47,10 @@ class MaxHeap {
     const int heap_size;
     int n_set = 0;
     static constexpr int max_order = std::numeric_limits<int>::max();
+    // no value is larger, so callers never push to a heap without capacity
+    static constexpr eT highest = std::numeric_limits<eT>::has_infinity
+                                      ? std::numeric_limits<eT>::infinity()
+                                      : std::numeric_limits<eT>::max();
     eT init;
 
  public:
@@ -55,18 +59,27 @@ class MaxHeap {
     /**
      * \brief Instantiate the container.
      *
-     * \param n       maximum number of values to store
+     * \param n       maximum number of values to store, nothing is stored if
+     *                n <= 0
      * \param initial initial `val` to set for all the entries
      */
-    explicit MaxHeap(int n, eT initial) : heap_size{n}, init{initial} {
-        heap.reserve(n + 1);
+    explicit MaxHeap(int n, eT initial)
+        : heap_size{std::max(n, 0)}, init{heap_size > 0 ? initial : highest} {
+        heap.reserve(heap_size + 1);
         for (int i = 0; i < heap_size; i++) {
             heap.push_back({max_order, -1, initial});
         }
-        std::make_heap(heap.begin(), heap.end(), compare());
-        std::pop_heap(heap.begin(), heap.end(), compare());
+        if (heap_size > 0) {
+            std::make_heap(heap.begin(), heap.end(), compare());
+            std::pop_heap(heap.begin(), heap.end(), compare());
+        }
     }
 
+    /**
+     * \brief Empty the heap.
+     *
+     * \returns the threshold that a value has to exceed to be pushed
+     */
     eT reset() {
         n_set = 0;
         for (int i = 0; i < heap_size; i++) {
@@ -81,6 +94,9 @@ class MaxHeap {
 
     /**
      * \brief Pop minimum value and store `val`.
+     *
+     * \details Only call this for a `val` that is larger than the threshold
+     * returned by `reset` or the last `push_pop`.
      *
      * \param idx index of the value
      * \param val value to store

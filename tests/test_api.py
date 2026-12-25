@@ -5,7 +5,16 @@ import psutil
 import pytest
 from scipy import sparse
 
-from sparse_dot_topn import _has_openmp_support, api, awesome_cossim_topn, sp_matmul, sp_matmul_topn, zip_sp_matmul_topn
+from sparse_dot_topn import (
+    _has_openmp_support,
+    api,
+    awesome_cossim_topn,
+    sp_matmul,
+    sp_matmul_topn,
+    unchecked,
+    zip_sp_matmul_topn,
+)
+from sparse_dot_topn.lib import _sparse_dot_topn_core as _core
 
 from ._resources import _assert_array_equal, _assert_smat_equal, _get_topn_elements
 
@@ -299,6 +308,33 @@ def test_sp_matmul_topn_zero(rng, dtype, sort, threshold):
     assert C_zip.shape == (20, 100)
     assert C_zip.dtype == dtype
     assert C_zip.nnz == 0
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32, np.int64])
+@pytest.mark.parametrize("sort", [True, False])
+def test_extension_topn_zero(rng, dtype, sort):
+    A = (10 * sparse.random(20, 50, density=0.5, format="csr", random_state=rng)).astype(dtype)
+    B = (10 * sparse.random(50, 30, density=0.5, format="csr", random_state=rng)).astype(dtype)
+    C = unchecked.sp_matmul_topn(A, B, top_n=0, sort=sort, threshold=0, density=1.0)
+    assert C.shape == (20, 30)
+    assert C.nnz == 0
+
+    if _has_openmp_support:
+        C_mt = unchecked.sp_matmul_topn_mt(A, B, top_n=0, sort=sort, threshold=0, n_threads=2)
+        assert C_mt.shape == (20, 30)
+        assert C_mt.nnz == 0
+
+    data, indices, indptr = _core.zip_sp_matmul_topn(
+        top_n=0,
+        Z_max_nnz=0,
+        nrows=20,
+        B_ncols=np.array([50, 50], A.indices.dtype),
+        data=[A.data, A.data],
+        indptr=[A.indptr, A.indptr],
+        indices=[A.indices, A.indices],
+    )
+    assert len(data) == len(indices) == 0
+    assert np.all(indptr == 0)
 
 
 def test_topn_negative_raises(rng):
