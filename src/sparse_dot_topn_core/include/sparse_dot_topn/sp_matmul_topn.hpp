@@ -116,6 +116,8 @@ inline void sp_matmul_topn(
 ) {
     std::vector<idxT> next(ncols, -1);
     std::vector<eT> sums(ncols, 0);
+    idxT* __restrict next_ptr = next.data();
+    eT* __restrict sums_ptr = sums.data();
 
     auto max_heap = MaxHeap<eT, idxT>(top_n, threshold);
     idxT nnz = 0;
@@ -137,17 +139,34 @@ inline void sp_matmul_topn(
 
             idxT B_ridx_start = B_indptr[j];
             idxT B_ridx_end = B_indptr[j + 1];
-            for (idxT B_ridx = B_ridx_start; B_ridx < B_ridx_end; B_ridx++) {
+            constexpr idxT PREFETCH_DIST = 16;
+            idxT B_ridx = B_ridx_start;
+#if defined(__GNUC__) || defined(__clang__)
+            idxT B_ridx_pf_end = B_ridx_end - PREFETCH_DIST;
+            for (; B_ridx < B_ridx_pf_end; B_ridx++) {
+                idxT k_pf = B_indices[B_ridx + PREFETCH_DIST];
+                __builtin_prefetch(sums_ptr + k_pf, 1, 1);
+                __builtin_prefetch(next_ptr + k_pf, 1, 1);
+                idxT k = B_indices[B_ridx];
+                sums_ptr[k] += v * B_data[B_ridx];
+                if (next_ptr[k] == -1) {
+                    next_ptr[k] = head;
+                    head = k;
+                    length++;
+                }
+            }
+#endif
+            for (; B_ridx < B_ridx_end; B_ridx++) {
                 idxT k = B_indices[B_ridx];  // kth column of B in row j
 
                 // multiply with value of B in (j,k) and accumulate to the
                 // result for kth column of row i
-                sums[k] += v * B_data[B_ridx];
+                sums_ptr[k] += v * B_data[B_ridx];
 
-                if (next[k] == -1) {
+                if (next_ptr[k] == -1) {
                     // keep a linked list, every element points to the next
                     // column index
-                    next[k] = head;
+                    next_ptr[k] = head;
                     head = k;
                     length++;
                 }
