@@ -142,8 +142,7 @@ inline void sp_matmul_topn(
             constexpr idxT PREFETCH_DIST = 16;
             idxT B_ridx = B_ridx_start;
 #if defined(__GNUC__) || defined(__clang__)
-            idxT B_ridx_pf_end = B_ridx_end - PREFETCH_DIST;
-            for (; B_ridx < B_ridx_pf_end; B_ridx++) {
+            for (; B_ridx_end - B_ridx > PREFETCH_DIST; B_ridx++) {
                 idxT k_pf = B_indices[B_ridx + PREFETCH_DIST];
                 __builtin_prefetch(sums_ptr + k_pf, 1, 1);
                 __builtin_prefetch(next_ptr + k_pf, 1, 1);
