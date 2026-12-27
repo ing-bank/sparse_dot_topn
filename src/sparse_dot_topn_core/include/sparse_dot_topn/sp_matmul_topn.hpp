@@ -114,8 +114,13 @@ inline void sp_matmul_topn(
     std::vector<idxT>& C_indptr,
     std::vector<idxT>& C_indices
 ) {
-    std::vector<idxT> next(ncols, -1);
-    std::vector<eT> sums(ncols, 0);
+    std::vector<idxT> stamps(ncols, -1);
+    std::vector<eT> sums(ncols);
+    std::vector<idxT> touched;
+    idxT* __restrict stamps_ptr = stamps.data();
+    eT* __restrict sums_ptr = sums.data();
+    idxT* __restrict touched_ptr = nullptr;
+    size_t touched_cap = 0;
 
     auto max_heap = MaxHeap<eT, idxT>(top_n, threshold);
     idxT nnz = 0;
@@ -123,7 +128,6 @@ inline void sp_matmul_topn(
     C_indptr[0] = 0;
 
     for (idxT i = 0; i < nrows; i++) {
-        idxT head = -2;
         idxT length = 0;
         eT min = max_heap.reset();
 
@@ -137,36 +141,38 @@ inline void sp_matmul_topn(
 
             idxT B_ridx_start = B_indptr[j];
             idxT B_ridx_end = B_indptr[j + 1];
+            size_t needed = static_cast<size_t>(length)
+                            + static_cast<size_t>(B_ridx_end - B_ridx_start);
+            if (needed > touched_cap) {
+                size_t max_cap = static_cast<size_t>(ncols);
+                touched_cap
+                    = std::min(max_cap, std::max(needed, touched_cap * 2));
+                touched.resize(touched_cap);
+                touched_ptr = touched.data();
+            }
             for (idxT B_ridx = B_ridx_start; B_ridx < B_ridx_end; B_ridx++) {
                 idxT k = B_indices[B_ridx];  // kth column of B in row j
 
+                if (stamps_ptr[k] != i) {
+                    stamps_ptr[k] = i;
+                    sums_ptr[k] = 0;
+                    touched_ptr[length++] = k;
+                }
+
                 // multiply with value of B in (j,k) and accumulate to the
                 // result for kth column of row i
-                sums[k] += v * B_data[B_ridx];
-
-                if (next[k] == -1) {
-                    // keep a linked list, every element points to the next
-                    // column index
-                    next[k] = head;
-                    head = k;
-                    length++;
-                }
+                sums_ptr[k] += v * B_data[B_ridx];
             }
         }
 
-        for (idxT jj = 0; jj < length; jj++) {
+        // Iterate in reverse touched order to preserve the linked-list order.
+        for (idxT jj = length; jj-- > 0;) {
+            idxT k = touched_ptr[jj];
+            eT val = sums_ptr[k];
             // length = number of columns set (may include 0s)
-            if (sums[head] > min && sums[head] != 0) {
-                min = max_heap.push_pop(head, sums[head]);
+            if (val > min && val != 0) {
+                min = max_heap.push_pop(k, val);
             }
-
-            idxT temp = head;
-            // iterate over columns
-            head = next[head];
-
-            // clear arrays
-            next[temp] = -1;
-            sums[temp] = 0;
         }
 
         if constexpr (insertion_sort) {
@@ -312,14 +318,18 @@ inline std::tuple<size_t, eT*, idxT*, idxT*> sp_matmul_topn_mt(
                indices,                     \
                row_nset)
     {
-        std::vector<idxT> next(ncols, -1);
-        std::vector<eT> sums(ncols, 0);
+        std::vector<idxT> stamps(ncols, -1);
+        std::vector<eT> sums(ncols);
+        std::vector<idxT> touched;
+        idxT* __restrict stamps_ptr = stamps.data();
+        eT* __restrict sums_ptr = sums.data();
+        idxT* __restrict touched_ptr = nullptr;
+        size_t touched_cap = 0;
 
         auto max_heap = MaxHeap<eT, idxT>(top_n, threshold);
 
 #pragma omp for
         for (idxT i = 0; i < nrows; i++) {
-            idxT head = -2;
             idxT length = 0;
 
             idxT offset = i * top_n;
@@ -338,37 +348,41 @@ inline std::tuple<size_t, eT*, idxT*, idxT*> sp_matmul_topn_mt(
 
                 idxT B_ridx_start = B_indptr[j];
                 idxT B_ridx_end = B_indptr[j + 1];
+                size_t needed
+                    = static_cast<size_t>(length)
+                      + static_cast<size_t>(B_ridx_end - B_ridx_start);
+                if (needed > touched_cap) {
+                    size_t max_cap = static_cast<size_t>(ncols);
+                    touched_cap
+                        = std::min(max_cap, std::max(needed, touched_cap * 2));
+                    touched.resize(touched_cap);
+                    touched_ptr = touched.data();
+                }
                 for (idxT B_ridx = B_ridx_start; B_ridx < B_ridx_end;
                      B_ridx++) {
                     idxT k = B_indices[B_ridx];  // kth column of B in row j
 
+                    if (stamps_ptr[k] != i) {
+                        stamps_ptr[k] = i;
+                        sums_ptr[k] = 0;
+                        touched_ptr[length++] = k;
+                    }
+
                     // multiply with value of B in (j,k) and accumulate to the
                     // result for kth column of row i
-                    sums[k] += v * B_data[B_ridx];
-
-                    if (next[k] == -1) {
-                        // keep a linked list, every element points to the next
-                        // column index
-                        next[k] = head;
-                        head = k;
-                        length++;
-                    }
+                    sums_ptr[k] += v * B_data[B_ridx];
                 }
             }
 
-            for (idxT jj = 0; jj < length; jj++) {
+            // Iterate in reverse touched order to preserve the linked-list
+            // order.
+            for (idxT jj = length; jj-- > 0;) {
+                idxT k = touched_ptr[jj];
+                eT val = sums_ptr[k];
                 // length = number of columns set (may include 0s)
-                if (sums[head] > min && sums[head] != 0) {
-                    min = max_heap.push_pop(head, sums[head]);
+                if (val > min && val != 0) {
+                    min = max_heap.push_pop(k, val);
                 }
-
-                idxT temp = head;
-                // iterate over columns
-                head = next[head];
-
-                // clear arrays
-                next[temp] = -1;
-                sums[temp] = 0;
             }
 
             if constexpr (insertion_sort) {
