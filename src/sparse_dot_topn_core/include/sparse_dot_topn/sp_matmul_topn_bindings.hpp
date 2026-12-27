@@ -44,12 +44,12 @@ inline nb::tuple sp_matmul_topn(
     const idxT ncols,
     std::optional<eT> threshold,
     const double density,
-    const nb_vec<eT>& A_data,
-    const nb_vec<idxT>& A_indptr,
-    const nb_vec<idxT>& A_indices,
-    const nb_vec<eT>& B_data,
-    const nb_vec<idxT>& B_indptr,
-    const nb_vec<idxT>& B_indices
+    const nb_vec<const eT>& A_data,
+    const nb_vec<const idxT>& A_indptr,
+    const nb_vec<const idxT>& A_indices,
+    const nb_vec<const eT>& B_data,
+    const nb_vec<const idxT>& B_indptr,
+    const nb_vec<const idxT>& B_indices
 ) {
     idxT result_size;
     eT local_threshold;
@@ -107,12 +107,12 @@ inline nb::tuple sp_matmul_topn_mt(
     const idxT ncols,
     std::optional<eT> threshold,
     const int n_threads,
-    const nb_vec<eT>& A_data,
-    const nb_vec<idxT>& A_indptr,
-    const nb_vec<idxT>& A_indices,
-    const nb_vec<eT>& B_data,
-    const nb_vec<idxT>& B_indptr,
-    const nb_vec<idxT>& B_indices
+    const nb_vec<const eT>& A_data,
+    const nb_vec<const idxT>& A_indptr,
+    const nb_vec<const idxT>& A_indices,
+    const nb_vec<const eT>& B_data,
+    const nb_vec<const idxT>& B_indptr,
+    const nb_vec<const idxT>& B_indices
 ) {
     eT local_threshold = threshold.value_or(core::no_threshold<eT>());
     auto [total_nonzero, C_data, C_indices, C_indptr]

@@ -32,12 +32,12 @@ template <typename eT, typename idxT, core::iffInt<idxT> = true>
 inline nb::tuple sp_matmul(
     const idxT nrows,
     const idxT ncols,
-    const nb_vec<eT>& A_data,
-    const nb_vec<idxT>& A_indptr,
-    const nb_vec<idxT>& A_indices,
-    const nb_vec<eT>& B_data,
-    const nb_vec<idxT>& B_indptr,
-    const nb_vec<idxT>& B_indices
+    const nb_vec<const eT>& A_data,
+    const nb_vec<const idxT>& A_indptr,
+    const nb_vec<const idxT>& A_indices,
+    const nb_vec<const eT>& B_data,
+    const nb_vec<const idxT>& B_indptr,
+    const nb_vec<const idxT>& B_indices
 ) {
     idxT* C_indptr = new idxT[nrows + 1];
     idxT result_size = core::sp_matmul_size(
@@ -80,12 +80,12 @@ inline nb::tuple sp_matmul_mt(
     const idxT nrows,
     const idxT ncols,
     const int n_threads,
-    const nb_vec<eT>& A_data,
-    const nb_vec<idxT>& A_indptr,
-    const nb_vec<idxT>& A_indices,
-    const nb_vec<eT>& B_data,
-    const nb_vec<idxT>& B_indptr,
-    const nb_vec<idxT>& B_indices
+    const nb_vec<const eT>& A_data,
+    const nb_vec<const idxT>& A_indptr,
+    const nb_vec<const idxT>& A_indices,
+    const nb_vec<const eT>& B_data,
+    const nb_vec<const idxT>& B_indptr,
+    const nb_vec<const idxT>& B_indices
 ) {
     idxT* C_indptr = new idxT[nrows + 1];
 

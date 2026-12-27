@@ -38,10 +38,10 @@ inline nb::tuple zip_sp_matmul_topn(
     const int top_n,
     const idxT Z_max_nnz,
     const idxT nrows,
-    const nb_vec<idxT>& B_ncols,
-    const std::vector<nb_vec<eT>>& data,
-    const std::vector<nb_vec<idxT>>& indptr,
-    const std::vector<nb_vec<idxT>>& indices
+    const nb_vec<const idxT>& B_ncols,
+    const std::vector<nb_vec<const eT>>& data,
+    const std::vector<nb_vec<const idxT>>& indptr,
+    const std::vector<nb_vec<const idxT>>& indices
 ) {
     const int n_mats = B_ncols.size();
     std::vector<const eT*> data_ptrs;

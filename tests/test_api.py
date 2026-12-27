@@ -481,3 +481,65 @@ def test_sp_matmul_topn_sizing_early_stop(dtype):
     expected = np.array([[0, 4, 3, 0, 100], [5, 4, 3, 0, 0], [-5, 0, 0, 0, 100], [0, 0, 0, 0, 0]], dtype=dtype)
     _assert_array_equal(C.toarray(), expected)
     _assert_array_equal(C.indptr, [0, 3, 6, 8, 8])
+
+
+def _read_only(mat):
+    # joblib passes large arrays to its workers as read-only memory maps
+    mat = mat.copy()
+    for arr in (mat.data, mat.indices, mat.indptr):
+        arr.flags.writeable = False
+    return mat
+
+
+@pytest.mark.parametrize("n_threads", [1, 2] if _has_openmp_support else [1])
+@pytest.mark.parametrize(("func", "kwargs"), [(sp_matmul, {}), (sp_matmul_topn, {"top_n": 5})])
+def test_read_only_inputs(rng, n_threads, func, kwargs):
+    A = sparse.random(20, 10, density=0.5, format="csr", random_state=rng)
+    B = sparse.random(10, 30, density=0.5, format="csr", random_state=rng)
+    C = func(_read_only(A), _read_only(B), n_threads=n_threads, **kwargs)
+    _assert_smat_equal(C, func(A, B, n_threads=n_threads, **kwargs))
+
+
+def test_zip_sp_matmul_topn_read_only_inputs(rng):
+    C_mats = [sparse.random(20, 30, density=0.5, format="csr", random_state=rng) for _ in range(2)]
+    C_ref = zip_sp_matmul_topn(top_n=5, C_mats=C_mats)
+    C_mats = [_read_only(C) for C in C_mats]
+    _assert_smat_equal(zip_sp_matmul_topn(top_n=5, C_mats=C_mats), C_ref)
+
+    B_ncols = np.array([30, 30], C_ref.indptr.dtype)
+    B_ncols.flags.writeable = False
+    data, _, _ = _core.zip_sp_matmul_topn(
+        top_n=5,
+        Z_max_nnz=C_ref.nnz,
+        nrows=20,
+        B_ncols=B_ncols,
+        data=[C.data for C in C_mats],
+        indptr=[C.indptr for C in C_mats],
+        indices=[C.indices for C in C_mats],
+    )
+    _assert_array_equal(data, C_ref.data)
+
+
+@pytest.mark.parametrize("sort", [True, False])
+def test_extension_topn_read_only_inputs(rng, sort):
+    # the functions in `api` copy the index arrays of A and B, the extension gets them as they are
+    A = sparse.random(20, 10, density=0.5, format="csr", random_state=rng)
+    B = sparse.random(10, 30, density=0.5, format="csr", random_state=rng)
+    kwargs = {"top_n": 5, "sort": sort, "threshold": 0.0}
+
+    C = unchecked.sp_matmul_topn(_read_only(A), _read_only(B), density=1.0, **kwargs)
+    _assert_smat_equal(C, unchecked.sp_matmul_topn(A, B, density=1.0, **kwargs))
+    if _has_openmp_support:
+        C = unchecked.sp_matmul_topn_mt(_read_only(A), _read_only(B), n_threads=2, **kwargs)
+        _assert_smat_equal(C, unchecked.sp_matmul_topn_mt(A, B, n_threads=2, **kwargs))
+
+
+def test_extension_sp_matmul_read_only_inputs(rng):
+    A = _read_only(sparse.random(20, 10, density=0.5, format="csr", random_state=rng))
+    B = _read_only(sparse.random(10, 30, density=0.5, format="csr", random_state=rng))
+    args = (20, 30, A.data, A.indptr, A.indices, B.data, B.indptr, B.indices)
+    results = [_core.sp_matmul(*args)]
+    if _has_openmp_support:
+        results.append(_core.sp_matmul_mt(20, 30, 2, *args[2:]))
+    for data, indices, indptr in results:
+        _assert_smat_equal(sparse.csr_matrix((data, indices, indptr), shape=(20, 30)), A.dot(B))
