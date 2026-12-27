@@ -41,6 +41,13 @@ sdist.include = [
   "src/sparse_dot_topn_core",
   "CMakeLists.txt",
 ]
+sdist.exclude = [
+  "bench/data",
+  "bench/data/*",
+  "bench/*.csv",
+  "bench/*.csv.gz",
+  "bench/*.npz",
+]
 
 # Build stable ABI wheels for CPython 3.12+
 wheel.py-api = "cp312"
@@ -169,6 +176,7 @@ notice-rgx = """(?mis)Copyright \\(c\\) 2023 ING Analytics Wholesale Banking.+""
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101", "PLR2004", "CPY001", "ANN001"]
+"bench/*" = ["T201", "INP001"]
 "docs/sphinx/source/conf.py" = ["INP", "CPY001"]
 "example.py" = ["T201", "CPY001"]
 
