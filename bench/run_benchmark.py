@@ -77,6 +77,12 @@ MIN_REPEATS_FOR_PR = 5
 MIN_RSS_ROUNDS_FOR_PR = 3
 # fresh processes differ by a few MB depending on allocator cache reuse
 RSS_ABS_TOLERANCE_MB = 4.0
+# Memory workers return freed large blocks to the OS immediately, so the peak reflects live
+# allocations instead of allocator caching, whose reuse depends on the exact block sizes.
+RSS_WORKER_ENV = {
+    "MallocLargeCache": "0",  # macOS libmalloc
+    "MALLOC_MMAP_THRESHOLD_": "131072",  # glibc; a fixed threshold disables its dynamic growth
+}
 N_BOOTSTRAP = 4000
 BOOTSTRAP_SEED = 0
 
@@ -647,14 +653,23 @@ class BenchmarkError(RuntimeError):
     pass
 
 
-def run_worker(python: str, mode: str, plan: dict[str, Any] | None, tmpdir: Path) -> dict[str, Any]:
+def run_worker(
+    python: str, mode: str, plan: dict[str, Any] | None, tmpdir: Path, env: dict[str, str] | None = None
+) -> dict[str, Any]:
     plan_path = tmpdir / f"plan_{time.monotonic_ns()}.json"
     out_path = tmpdir / f"out_{time.monotonic_ns()}.json"
     cmd = [python, str(SCRIPT_PATH), "--_worker", mode, "--_out", str(out_path)]
     if plan is not None:
         plan_path.write_text(json.dumps(plan), encoding="utf-8")
         cmd += ["--_plan", str(plan_path)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, cwd=tempfile.gettempdir())
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tempfile.gettempdir(),
+        env={**os.environ, **env} if env else None,
+    )
     if proc.returncode != 0:
         msg = f"Worker `{mode}` failed with {python} (exit {proc.returncode}):\n{proc.stderr[-4000:]}"
         raise BenchmarkError(msg)
@@ -825,10 +840,12 @@ def run_benchmark(args: argparse.Namespace, builds: dict[str, str], tmpdir: Path
                 order = roles if (i + rnd) % 2 == 0 else roles[::-1]
                 for role in order:
                     plan = {"keys": [key], "data": str(inputs[role, cdef.dataset])}
-                    res = run_worker(builds[role], "rss", plan, tmpdir)
+                    res = run_worker(builds[role], "rss", plan, tmpdir, env=RSS_WORKER_ENV)
                     _check_binary(info, role, res)
                     rss[key][role].append(res["extra_mb"])
-                    rss_method = res["method"]
+                    rss_method = f"{res['method']}, allocator: " + " ".join(
+                        f"{k}={v}" for k, v in RSS_WORKER_ENV.items()
+                    )
             print(f"[rss {i + 1}/{len(keys)}] {key}", file=sys.stderr, flush=True)
 
     host["loadavg_end"] = [round(x, 2) for x in os.getloadavg()]
