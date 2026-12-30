@@ -4,6 +4,7 @@ import numpy as np
 import psutil
 import pytest
 from scipy import sparse
+
 from sparse_dot_topn import _has_openmp_support, api, sp_matmul, sp_matmul_topn, unchecked, zip_sp_matmul_topn
 from sparse_dot_topn.lib import _sparse_dot_topn_core as _core
 
