@@ -29,32 +29,40 @@ Any PR that touches:
 - Build configuration (`CMakeLists.txt`, `pyproject.toml`), or
 - Sparse execution paths in Python (`src/sparse_dot_topn/`)
 
-**must** run the repository's offline TF-IDF benchmark (`bench/run_benchmark.py`) comparing `master` against your branch using **identical compiler flags, build type, Python environment, and hardware**.
+**must** run the repository's offline A/B benchmark (`bench/run_benchmark.py`), which compares a `master` build against your branch build interleaved on the same machine.
 
 ### Strict Benchmark Rules
 
-1. **No synthetic matrix substitutions:** Do **not** benchmark using `scipy.sparse.random` or other uniform random matrices. Uniform random matrices miss Zipfian term-frequency skew, hot columns, heap contention, and OpenMP thread load imbalance.
-2. **Do not tamper with fixtures:** `bench/run_benchmark.py` runs completely offline against committed SEC EDGAR TF-IDF fixtures under `bench/data/` (`edgar_word_100k.npz` and `edgar_char3_40k.npz`) and verifies their pinned SHA-256 hashes. Do not replace, downsample, or bypass SHA-256 verification.
-3. **Cover single-threaded and multi-threaded paths:** Run both `n_threads=1` and multi-threaded configurations (e.g., `--threads 1,4`), covering realistic `top_n`, `threshold`, `sort`, `density`, `float32`/`float64`, `sp_matmul`, `sp_matmul_topn`, and `zip_sp_matmul_topn` workloads. Build with OpenMP enabled (`-DSDTN_ENABLE_OPENMP=ON`) when evaluating multi-threaded code.
-4. **No regressions beyond noise (~2–3%):** Median wall-clock time and peak RSS must not regress beyond normal measurement noise (~2–3%) on real-world workloads. Any deliberate trade-off must be explicitly justified and accepted in the linked issue.
+1. **Use master's benchmark, unmodified:** Run `bench/run_benchmark.py` from a `master` checkout. The report records the script's git blob hash, the SHA-256 of each loaded extension binary, and the source revision of each build. Changes to `bench/` require their own maintainer-approved issue and must not be bundled with the change being measured.
+2. **No synthetic matrix substitutions:** Do **not** benchmark using `scipy.sparse.random`, uniform random matrices, or your own generated data. The only synthetic input is the built-in `wide` case: a pinned, deterministic corpus resampled from the word fixture's empirical term-frequency and document-length distributions, which exercises accumulators that exceed the CPU caches. Do not modify it.
+3. **Do not tamper with fixtures:** The committed SEC EDGAR TF-IDF fixtures under `bench/data/` (`edgar_word_100k.npz`, `edgar_char3_40k.npz`) and the wide corpus structure are SHA-256 verified. Do not replace, downsample, or bypass verification.
+4. **Run the full configuration:** Run all cases (no `--filter`, `--dataset`, or `--quick`) with `--threads 1,4`, both builds compiled with identical flags and OpenMP enabled (`-DSDTN_ENABLE_OPENMP=ON`), and identical Python/NumPy/SciPy versions. The report's **Validity** section must say the configuration is valid.
+5. **Outputs must be bit-identical:** The benchmark compares SHA-256 hashes of every output (`data`, `indices`, `indptr`). Any difference fails the run and must be explained and accepted in the linked issue.
+6. **No regressions:** No case may receive a `REGRESSED` verdict for time or peak memory. Any deliberate trade-off must be explicitly justified and accepted in the linked issue.
+7. **Only `IMPROVED` verdicts are improvements:** A case is `IMPROVED` only when its 95% confidence interval excludes zero and the median change exceeds the threshold (default 3%). `NEUTRAL` and `INCONCLUSIVE` are not speed-ups. If the A/A column flags noise (⚠), use a quieter machine; do not rerun until a favourable result appears. Report every run you performed.
 
 ### How to Run and Report
 
-```shell
-# 1. Baseline on master
-git checkout master
-pip install --no-build-isolation --no-deps .
-python bench/run_benchmark.py --json /tmp/bench_master.json --build-info "<compiler & CMAKE_ARGS>"
+Build each revision from a **clean worktree** into its own virtual environment, with a separate build directory (the default `build/{wheel_tag}` cache is shared between checkouts, and stray untracked extension modules in `src/` get packaged). Pin identical NumPy/SciPy versions in both environments; the benchmark refuses to compare mismatched environments or identical binaries:
 
-# 2. Candidate on your branch (identical build flags & environment)
-git checkout <your-branch>
-pip install --no-build-isolation --no-deps .
-python bench/run_benchmark.py --json /tmp/bench_branch.json --compare /tmp/bench_master.json --build-info "<compiler & CMAKE_ARGS>"
+```shell
+git worktree add /tmp/sdtn-master master
+git worktree add /tmp/sdtn-branch <your-branch>
+NUMPY=2.2.6 SCIPY=1.15.3  # any versions, but identical for both builds
+for name in master branch; do
+  python3 -m venv /tmp/venv-$name
+  /tmp/venv-$name/bin/pip install "scikit-build-core>=0.4.3" "nanobind>=1.3.2" "numpy==$NUMPY" "scipy==$SCIPY" psutil
+  CMAKE_ARGS="-DSDTN_ENABLE_OPENMP=ON" /tmp/venv-$name/bin/pip install --no-build-isolation --no-deps \
+      -C build-dir=/tmp/sdtn-build-$name /tmp/sdtn-$name
+done
+
+# Interleaved A/B run using master's script (takes roughly 20-30 minutes)
+/tmp/venv-master/bin/python /tmp/sdtn-master/bench/run_benchmark.py \
+    --baseline /tmp/venv-master/bin/python --candidate /tmp/venv-branch/bin/python \
+    --threads 1,4 --build-info "<compiler version & CMAKE_ARGS>" --json bench_ab.json
 ```
 
-Paste the full Markdown output into the PR description, including:
-- **Environment:** OS, CPU model and core count, Python/NumPy/SciPy versions, compiler version, build flags, and OpenMP status.
-- **Comparison table:** Baseline (`master`) vs. branch median wall-clock time (ms), percentage delta, and peak RSS (MB).
+Paste the **full, unedited** Markdown output into the PR description and attach `bench_ab.json` (it contains every raw sample; maintainers re-render it with `python bench/run_benchmark.py --report bench_ab.json` and may rerun the benchmark themselves). The exit code is non-zero when any case regresses or outputs differ.
 
 ---
 

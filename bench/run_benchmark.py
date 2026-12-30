@@ -1,49 +1,60 @@
 # Copyright (c) 2023 ING Analytics Wholesale Banking
-"""Offline real-world TF-IDF performance benchmark for sparse_dot_topn.
+"""Offline, interleaved A/B performance benchmark for sparse_dot_topn.
 
-Uses committed, SHA-256-verified SEC EDGAR company-name TF-IDF fixtures under
-`bench/data/` with zero network access and no dependencies beyond `sparse_dot_topn`'s
-runtime requirements (`numpy`, `scipy`, `psutil`).
+Compares two *installed* builds of sparse_dot_topn, each given as the Python interpreter of
+an isolated environment, on committed SHA-256-verified SEC EDGAR TF-IDF fixtures plus one
+deterministic wide corpus resampled from them.
 
-Typical baseline-vs-branch usage:
-    # On master:
-    python bench/run_benchmark.py --json /tmp/bench_master.json
+This script is the orchestrator. It spawns worker processes with each interpreter, interleaving
+them in ABBA order so drift (thermals, frequency scaling, background load) hits both builds
+equally. Both builds run the case definitions of *this* file, outputs must be bit-identical,
+peak RSS is measured per case in fresh processes, and every timing delta is reported with a
+bootstrap confidence interval and an A/A noise estimate (baseline vs itself).
 
-    # On your branch (built with identical compiler flags):
-    python bench/run_benchmark.py --json /tmp/bench_branch.json --compare /tmp/bench_master.json
+Typical usage (see bench/README.md for creating the two environments):
+    python bench/run_benchmark.py \
+        --baseline /tmp/sdtn-master/bin/python \
+        --candidate /tmp/sdtn-branch/bin/python \
+        --json /tmp/bench_ab.json
+
+Single-build exploration (no verdicts):
+    python bench/run_benchmark.py --python /tmp/sdtn-branch/bin/python
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import gc
 import hashlib
 import json
 import os
 import platform
+import re
 import resource
-import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlparse
 
 import numpy as np
 import psutil
-import scipy
-import sparse_dot_topn
-from scipy.sparse import csr_matrix
-from sparse_dot_topn import sp_matmul, sp_matmul_topn, zip_sp_matmul_topn
-from sparse_dot_topn.lib import _sparse_dot_topn_core as _core
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-BENCH_DIR = Path(__file__).parent.resolve()
+    from scipy.sparse import csr_matrix
+
+SCHEMA_VERSION = 2
+SCRIPT_PATH = Path(__file__).resolve()
+BENCH_DIR = SCRIPT_PATH.parent
 DATA_DIR = BENCH_DIR / "data"
+MB = 1024.0 * 1024.0
 
 # Pinned SHA-256 hashes for committed fixtures. Do NOT modify without maintainer approval.
 FIXTURE_SHA256: dict[str, str] = {
@@ -51,21 +62,28 @@ FIXTURE_SHA256: dict[str, str] = {
     "edgar_char3_40k.npz": "0db77ea738cd073d0fbe3d96cb2737e7812502b20685b1160c16c80fb14936e6",
 }
 
+# Wide corpus: documents resampled from the word fixture's empirical document-length and
+# document-frequency distributions (Zipf skew preserved), giving millions of output columns
+# whose accumulators do not fit in cache. Generated from the raw PCG64 bit stream, which is
+# stable across NumPy versions; the resulting structure is pinned below.
+WIDE_SEED = 20240611
+WIDE_N_DOCS = 4_000_000
+WIDE_QUERY_ROWS = 500
+WIDE_MATMUL_ROWS = 32
+WIDE_STRUCTURE_SHA256 = "7779e63c27d2e294e4dab39e1e2e0fd765581383e517b2c1bc044747bd23fdaa"
 
-@dataclass
-class CaseResult:
-    name: str
-    dataset: str
-    n_threads: int
-    median_ms: float
-    min_ms: float
-    max_ms: float
-    iqr_ms: float
-    peak_rss_mb: float
-    rss_delta_mb: float
-    output_nnz: int
-    output_sum: float
-    samples_ms: list[float]
+MIN_ROUNDS_FOR_PR = 6
+MIN_REPEATS_FOR_PR = 5
+MIN_RSS_ROUNDS_FOR_PR = 3
+# fresh processes differ by a few MB depending on allocator cache reuse
+RSS_ABS_TOLERANCE_MB = 4.0
+N_BOOTSTRAP = 4000
+BOOTSTRAP_SEED = 0
+
+
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
 
 
 def sha256_file(path: Path) -> str:
@@ -76,17 +94,20 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def load_tfidf_fixture(filename: str, dtype: np.dtype = np.dtype(np.float32)) -> csr_matrix:
-    """Verify SHA-256 of a committed fixture and reconstruct its L2-normalized CSR matrix."""
+def git_blob_sha1(path: Path) -> str:
+    """Hash as `git hash-object` would, so a report can be matched against `git ls-tree master bench/`."""
+    content = path.read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(content) + content, usedforsecurity=False).hexdigest()
+
+
+def _verified_fixture_path(filename: str) -> Path:
     if filename not in FIXTURE_SHA256:
         msg = f"Unknown fixture: {filename}"
         raise ValueError(msg)
-
     path = DATA_DIR / filename
     if not path.exists():
         msg = f"Benchmark fixture not found: {path}"
         raise FileNotFoundError(msg)
-
     actual = sha256_file(path)
     expected = FIXTURE_SHA256[filename]
     if actual != expected:
@@ -97,490 +118,1137 @@ def load_tfidf_fixture(filename: str, dtype: np.dtype = np.dtype(np.float32)) ->
             "Do not modify or replace the committed benchmark fixtures."
         )
         raise RuntimeError(msg)
+    return path
 
-    with np.load(path, allow_pickle=False) as archive:
-        data = archive["data"].astype(dtype)
-        indices = archive["indices"].astype(np.int32, copy=False)
-        indptr = archive["indptr"].astype(np.int32, copy=False)
-        shape = tuple(int(x) for x in archive["shape"])
-        idf = archive["idf"].astype(dtype, copy=False)
 
-    mat = csr_matrix((data, indices, indptr), shape=shape)
-    mat.data *= idf[mat.indices]
+def _read_fixture(filename: str) -> dict[str, np.ndarray]:
+    with np.load(_verified_fixture_path(filename), allow_pickle=False) as archive:
+        return {k: archive[k] for k in ("data", "indices", "indptr", "shape", "idf")}
+
+
+def _tfidf_from_counts(
+    counts: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    shape: tuple[int, int],
+    idf: np.ndarray,
+    dtype: np.dtype,
+) -> csr_matrix:
+    from scipy.sparse import csr_matrix  # noqa: PLC0415
+
+    mat = csr_matrix((counts.astype(dtype), indices, indptr), shape=shape)
+    mat.data *= idf.astype(dtype, copy=False)[mat.indices]
     row_norms = np.sqrt(mat.power(2).sum(axis=1)).A1
     mat.data /= np.repeat(np.maximum(row_norms, dtype.type(1e-12)), np.diff(mat.indptr))
     return mat
 
 
-def _detect_cpu_model() -> str:
-    system = platform.system()
+def load_tfidf_fixture(filename: str, dtype: np.dtype = np.dtype(np.float32)) -> csr_matrix:
+    """Verify SHA-256 of a committed fixture and reconstruct its L2-normalized CSR matrix."""
+    a = _read_fixture(filename)
+    shape = (int(a["shape"][0]), int(a["shape"][1]))
+    return _tfidf_from_counts(
+        a["data"],
+        a["indices"].astype(np.int32, copy=False),
+        a["indptr"].astype(np.int32, copy=False),
+        shape,
+        a["idf"],
+        dtype,
+    )
+
+
+def _uniform_from_raw(bitgen: np.random.PCG64, n: int) -> np.ndarray:
+    return (bitgen.random_raw(n) >> np.uint64(11)).astype(np.float64) * (2.0**-53)
+
+
+def generate_wide_structure() -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Deterministically generate the wide corpus as (indptr, indices, counts, n_terms)."""
+    a = _read_fixture("edgar_word_100k.npz")
+    n_terms = int(a["shape"][1])
+    cum_df = np.cumsum(np.bincount(a["indices"], minlength=n_terms), dtype=np.int64)
+    cum_len = np.cumsum(np.bincount(np.diff(a["indptr"].astype(np.int64))), dtype=np.int64)
+
+    bitgen = np.random.PCG64(WIDE_SEED)
+    u_len = np.floor(_uniform_from_raw(bitgen, WIDE_N_DOCS) * cum_len[-1])
+    lens = np.searchsorted(cum_len, u_len, side="right").astype(np.int64)
+    u_term = np.floor(_uniform_from_raw(bitgen, int(lens.sum())) * cum_df[-1])
+    terms = np.searchsorted(cum_df, u_term, side="right").astype(np.int64)
+
+    # merge duplicate terms within a document into counts, rows sorted by term
+    key = np.repeat(np.arange(WIDE_N_DOCS, dtype=np.int64), lens) * n_terms + terms
+    key.sort()
+    first = np.ones(key.size, dtype=bool)
+    first[1:] = key[1:] != key[:-1]
+    starts = np.flatnonzero(first)
+    counts = np.diff(np.append(starts, key.size)).astype(np.uint8)
+    key = key[starts]
+    rows = key // n_terms
+    indices = (key % n_terms).astype(np.int32)
+    indptr = np.zeros(WIDE_N_DOCS + 1, dtype=np.int64)
+    np.cumsum(np.bincount(rows, minlength=WIDE_N_DOCS), out=indptr[1:])
+    return indptr, indices, counts, n_terms
+
+
+def wide_structure_sha256(indptr: np.ndarray, indices: np.ndarray, counts: np.ndarray) -> str:
+    h = hashlib.sha256()
+    for arr in (indptr, indices, counts):
+        arr = np.ascontiguousarray(arr)
+        h.update(arr.dtype.str.encode())
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def load_wide_corpus(dtype: np.dtype = np.dtype(np.float32)) -> csr_matrix:
+    indptr, indices, counts, n_terms = generate_wide_structure()
+    digest = wide_structure_sha256(indptr, indices, counts)
+    if digest != WIDE_STRUCTURE_SHA256:
+        msg = (
+            "Wide corpus structure does not match its pinned SHA-256.\n"
+            f"  expected: {WIDE_STRUCTURE_SHA256}\n  actual:   {digest}\n"
+            "Do not modify the wide-corpus generator or its parameters."
+        )
+        raise RuntimeError(msg)
+    idf = _read_fixture("edgar_word_100k.npz")["idf"]
+    return _tfidf_from_counts(counts, indices, indptr.astype(np.int32), (WIDE_N_DOCS, n_terms), idf, dtype)
+
+
+def _with_int64_indices(mat: csr_matrix) -> csr_matrix:
+    mat = mat.copy()
+    mat.indices = mat.indices.astype(np.int64)
+    mat.indptr = mat.indptr.astype(np.int64)
+    return mat
+
+
+def prepare_dataset(name: str) -> dict[str, Any]:
+    if name == "word":
+        m32 = load_tfidf_fixture("edgar_word_100k.npz", np.dtype(np.float32))
+        m64 = load_tfidf_fixture("edgar_word_100k.npz", np.dtype(np.float64))
+        half = m32.shape[0] // 2
+        return {
+            "A": m32[:half].tocsr(),
+            "B": m32[half:].T.tocsr(),
+            "A64": m64[:half].tocsr(),
+            "B64": m64[half:].T.tocsr(),
+            # smaller slice for full sp_matmul to keep memory bounded on modest machines
+            "A_mm": m32[:25_000].tocsr(),
+            "B_mm": m32[half : half + 25_000].T.tocsr(),
+        }
+    if name == "char3":
+        m32 = load_tfidf_fixture("edgar_char3_40k.npz", np.dtype(np.float32))
+        m64 = load_tfidf_fixture("edgar_char3_40k.npz", np.dtype(np.float64))
+        half = m32.shape[0] // 2
+        d = {
+            "A": m32[:half].tocsr(),
+            "B": m32[half:].T.tocsr(),
+            "A64": m64[:half].tocsr(),
+            "B64": m64[half:].T.tocsr(),
+            "A_mm": m32[:10_000].tocsr(),
+            "B_mm": m32[half : half + 10_000].T.tocsr(),
+        }
+        d["Ai64"] = _with_int64_indices(d["A"])
+        d["Bi64"] = _with_int64_indices(d["B"])
+
+        from sparse_dot_topn import sp_matmul_topn  # noqa: PLC0415
+
+        chunk = half // 4
+        d["C_zip"] = [
+            sp_matmul_topn(
+                d["A"],
+                m32[half + i * chunk : half + (i + 1) * chunk].T.tocsr(),
+                top_n=20,
+                threshold=0.0,
+                sort=True,
+                n_threads=1,
+            )
+            for i in range(4)
+        ]
+        return d
+    if name == "wide":
+        queries = load_tfidf_fixture("edgar_word_100k.npz", np.dtype(np.float32))
+        return {
+            "A": queries[:WIDE_QUERY_ROWS].tocsr(),
+            "A_mm": queries[:WIDE_MATMUL_ROWS].tocsr(),
+            "B": load_wide_corpus(np.dtype(np.float32)).T.tocsr(),
+        }
+    msg = f"Unknown dataset: {name}"
+    raise ValueError(msg)
+
+
+def save_dataset(d: dict[str, Any], directory: Path) -> None:
+    """Store prepared inputs so RSS workers can load them without allocator-cached temporaries."""
+    directory.mkdir(parents=True, exist_ok=True)
+    index: dict[str, dict[str, Any]] = {}
+    for name, value in d.items():
+        mats = value if isinstance(value, list) else [value]
+        for i, m in enumerate(mats):
+            entry = f"{name}/{i}" if isinstance(value, list) else name
+            for field in ("data", "indices", "indptr"):
+                np.save(directory / f"{len(index)}_{field}.npy", getattr(m, field))
+            index[entry] = {"file": len(index), "shape": [int(x) for x in m.shape]}
+    (directory / "index.json").write_text(json.dumps(index), encoding="utf-8")
+
+
+def load_dataset(directory: Path) -> dict[str, Any]:
+    from scipy.sparse import csr_matrix  # noqa: PLC0415
+
+    index = json.loads((directory / "index.json").read_text(encoding="utf-8"))
+    out: dict[str, Any] = {}
+    for entry, meta in index.items():
+        # .npy files are read straight into the destination array (no zipfile temporaries)
+        arrays = {f: np.load(directory / f"{meta['file']}_{f}.npy") for f in ("data", "indices", "indptr")}
+        # assign arrays directly: the constructor may downcast int64 indices
+        m = csr_matrix(tuple(meta["shape"]), dtype=arrays["data"].dtype)
+        m.data, m.indices, m.indptr = arrays["data"], arrays["indices"], arrays["indptr"]
+        name, _, idx = entry.partition("/")
+        if idx:
+            out.setdefault(name, []).append(m)
+        else:
+            out[name] = m
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Cases
+# ---------------------------------------------------------------------------
+
+DATASETS = ("word", "char3", "wide")
+
+
+@dataclass(frozen=True)
+class CaseDef:
+    name: str
+    dataset: str
+    threaded: bool
+    make: Callable[[dict[str, Any], int], Callable[[], Any]]
+
+
+def _topn(a: str, b: str, **kwargs: Any) -> Callable[[dict[str, Any], int], Callable[[], Any]]:
+    def make(d: dict[str, Any], nt: int) -> Callable[[], Any]:
+        from sparse_dot_topn import sp_matmul_topn  # noqa: PLC0415
+
+        A, B = d[a], d[b]
+        return lambda: sp_matmul_topn(A, B, n_threads=nt, **kwargs)
+
+    return make
+
+
+def _matmul(a: str, b: str) -> Callable[[dict[str, Any], int], Callable[[], Any]]:
+    def make(d: dict[str, Any], nt: int) -> Callable[[], Any]:
+        from sparse_dot_topn import sp_matmul  # noqa: PLC0415
+
+        A, B = d[a], d[b]
+        return lambda: sp_matmul(A, B, n_threads=nt)
+
+    return make
+
+
+def _zip(d: dict[str, Any], nt: int) -> Callable[[], Any]:
+    from sparse_dot_topn import zip_sp_matmul_topn  # noqa: PLC0415
+
+    mats = d["C_zip"]
+    return lambda: zip_sp_matmul_topn(top_n=20, C_mats=mats)
+
+
+def case_defs() -> list[CaseDef]:
+    defs: list[CaseDef] = []
+    for ds in ("word", "char3"):
+        defs += [
+            CaseDef(f"{ds}: topn=20 thr=0.0 f32", ds, True, _topn("A", "B", top_n=20, threshold=0.0)),
+            CaseDef(f"{ds}: topn=20 thr=None f32", ds, True, _topn("A", "B", top_n=20, threshold=None)),
+            CaseDef(
+                f"{ds}: topn=20 thr=0.5 d=0.1 sort f32",
+                ds,
+                True,
+                _topn("A", "B", top_n=20, threshold=0.5, density=0.1, sort=True),
+            ),
+            CaseDef(f"{ds}: topn=100 thr=0.0 f32", ds, True, _topn("A", "B", top_n=100, threshold=0.0)),
+            CaseDef(f"{ds}: topn=20 thr=0.0 f64", ds, True, _topn("A64", "B64", top_n=20, threshold=0.0)),
+        ]
+    defs += [
+        CaseDef(
+            "char3: topn=20 thr=0.0 f32 idx64",
+            "char3",
+            True,
+            _topn("Ai64", "Bi64", top_n=20, threshold=0.0, idx_dtype=np.int64),
+        ),
+        CaseDef("word: sp_matmul 25k f32", "word", True, _matmul("A_mm", "B_mm")),
+        CaseDef("char3: sp_matmul 10k f32", "char3", True, _matmul("A_mm", "B_mm")),
+        CaseDef("char3: zip_sp_matmul_topn 4x5k f32", "char3", False, _zip),
+        CaseDef(
+            f"wide: topn=10 thr=0.0 f32 ({WIDE_QUERY_ROWS} rows)",
+            "wide",
+            True,
+            _topn("A", "B", top_n=10, threshold=0.0),
+        ),
+        CaseDef(f"wide: sp_matmul f32 ({WIDE_MATMUL_ROWS} rows)", "wide", True, _matmul("A_mm", "B")),
+    ]
+    return defs
+
+
+def case_key(name: str, nt: int) -> str:
+    return f"{name} | t={nt}"
+
+
+def select_cases(datasets: list[str], threads: list[int], pattern: str | None) -> list[tuple[str, CaseDef, int]]:
+    regex = re.compile(pattern) if pattern else None
+    selected = []
+    for ds in datasets:
+        for cdef in case_defs():
+            if cdef.dataset != ds:
+                continue
+            for nt in threads if cdef.threaded else [1]:
+                key = case_key(cdef.name, nt)
+                if regex is None or regex.search(key):
+                    selected.append((key, cdef, nt))
+    return selected
+
+
+def resolve_keys(keys: list[str]) -> list[tuple[str, CaseDef, int]]:
+    by_name = {c.name: c for c in case_defs()}
+    out = []
+    for key in keys:
+        name, nt = key.rsplit(" | t=", 1)
+        out.append((key, by_name[name], int(nt)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Worker side (runs inside the environment under test)
+# ---------------------------------------------------------------------------
+
+
+def hash_csr(mat: csr_matrix) -> str:
+    h = hashlib.sha256(repr(tuple(mat.shape)).encode())
+    for arr in (mat.indptr, mat.indices, mat.data):
+        arr = np.ascontiguousarray(arr)
+        h.update(arr.dtype.str.encode())
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def _core_module_path() -> Path:
+    from sparse_dot_topn.lib import _sparse_dot_topn_core as core  # noqa: PLC0415
+
+    return Path(core.__file__).resolve()
+
+
+def worker_fingerprint() -> dict[str, Any]:
+    import importlib.metadata as md  # noqa: PLC0415
+
+    import scipy  # noqa: PLC0415
+
+    import sparse_dot_topn  # noqa: PLC0415
+    from sparse_dot_topn.lib import _sparse_dot_topn_core as core  # noqa: PLC0415
+
+    core_path = _core_module_path()
+    direct_url = None
     try:
-        if system == "Darwin":
+        txt = md.distribution("sparse_dot_topn").read_text("direct_url.json")
+        direct_url = json.loads(txt) if txt else None
+    except md.PackageNotFoundError:
+        pass
+    return {
+        "python": platform.python_version(),
+        "python_implementation": platform.python_implementation(),
+        "executable": sys.executable,
+        "prefix": sys.prefix,
+        "numpy": np.__version__,
+        "scipy": scipy.__version__,
+        "sparse_dot_topn": getattr(sparse_dot_topn, "__version__", "unknown"),
+        "core_file": str(core_path),
+        "core_sha256": sha256_file(core_path),
+        "core_files_in_lib": sorted(p.name for p in core_path.parent.glob("_sparse_dot_topn_core*")),
+        "openmp": bool(getattr(core, "_has_openmp_support", False)),
+        "direct_url": direct_url,
+    }
+
+
+def _prepare(cases: list[tuple[str, CaseDef, int]]) -> dict[str, dict[str, Any]]:
+    return {ds: prepare_dataset(ds) for ds in dict.fromkeys(c.dataset for _, c, _ in cases)}
+
+
+def worker_timing(plan: dict[str, Any]) -> dict[str, Any]:
+    cases = resolve_keys(plan["keys"])
+    data = _prepare(cases)
+    results: dict[str, Any] = {}
+    for key, cdef, nt in cases:
+        fn = cdef.make(data[cdef.dataset], nt)
+        for _ in range(plan["warmup"]):
+            del_res = fn()
+            del del_res
+        samples: list[float] = []
+        hashes: list[str] = []
+        nnz, total = 0, 0.0
+        for i in range(plan["repeats"]):
+            gc.collect()
+            t0 = time.perf_counter()
+            res = fn()
+            samples.append((time.perf_counter() - t0) * 1000.0)
+            if i in (0, plan["repeats"] - 1):
+                hashes.append(hash_csr(res))
+            if i == 0:
+                nnz = int(res.nnz)
+                total = float(res.data.sum(dtype=np.float64)) if res.nnz else 0.0
+            del res
+        results[key] = {"samples_ms": samples, "hashes": sorted(set(hashes)), "nnz": nnz, "sum": total}
+        del fn
+    return {"core_sha256": sha256_file(_core_module_path()), "cases": results}
+
+
+def _release_free_memory() -> None:
+    gc.collect()
+    try:
+        if sys.platform.startswith("linux"):
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        elif sys.platform == "darwin":
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            libc.malloc_zone_pressure_relief.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            libc.malloc_zone_pressure_relief(None, 0)
+    except (OSError, AttributeError):
+        pass
+
+
+def _ru_maxrss_bytes() -> int:
+    maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return maxrss if sys.platform == "darwin" else maxrss * 1024
+
+
+def _linux_status_bytes(field: str) -> int:
+    for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+        if line.startswith(field + ":"):
+            return int(line.split()[1]) * 1024
+    msg = f"{field} not found in /proc/self/status"
+    raise RuntimeError(msg)
+
+
+def _peak_linux(fn: Callable[[], Any]) -> dict[str, Any] | None:
+    try:
+        # "5" resets VmHWM to the current RSS
+        Path("/proc/self/clear_refs").write_text("5", encoding="ascii")
+        base = _linux_status_bytes("VmRSS")
+    except (OSError, RuntimeError):
+        return None
+    res = fn()
+    peak = _linux_status_bytes("VmHWM")
+    del res
+    return {"extra_mb": max(peak - base, 0) / MB, "method": "Linux VmHWM after clear_refs"}
+
+
+def _peak_darwin(fn: Callable[[], Any]) -> dict[str, Any] | None:
+    # phys_footprint excludes pages the allocator has marked reusable, unlike RSS
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        lib.proc_reset_footprint_interval.argtypes = [ctypes.c_int]
+    except (OSError, AttributeError):
+        return None
+    pid = os.getpid()
+    buf = (ctypes.c_uint64 * 37)()  # rusage_info_v4: 16-byte uuid + 35 uint64 fields
+    phys_footprint, interval_max = 2 + 7, 2 + 33
+
+    def rusage() -> None:
+        if lib.proc_pid_rusage(pid, 4, ctypes.byref(buf)) != 0:
+            msg = "proc_pid_rusage failed"
+            raise OSError(msg)
+
+    try:
+        if lib.proc_reset_footprint_interval(pid) != 0:
+            return None
+        rusage()
+    except OSError:
+        return None
+    base = buf[phys_footprint]
+    res = fn()
+    rusage()
+    del res
+    return {"extra_mb": max(buf[interval_max] - base, 0) / MB, "method": "macOS interval max phys_footprint"}
+
+
+def _peak_sampled(fn: Callable[[], Any]) -> dict[str, Any]:
+    proc = psutil.Process()
+    base = peak = proc.memory_info().rss
+    stop = threading.Event()
+
+    def sampler() -> None:
+        nonlocal peak
+        while not stop.is_set():
+            peak = max(peak, proc.memory_info().rss)
+            stop.wait(0.0005)
+
+    maxrss_before = _ru_maxrss_bytes()
+    thread = threading.Thread(target=sampler, daemon=True)
+    thread.start()
+    try:
+        res = fn()
+        peak = max(peak, proc.memory_info().rss)
+        del res
+    finally:
+        stop.set()
+        thread.join()
+    method = "RSS sampling (0.5 ms)"
+    if _ru_maxrss_bytes() > maxrss_before:
+        peak = max(peak, _ru_maxrss_bytes())
+        method += " + ru_maxrss"
+    return {"extra_mb": max(peak - base, 0) / MB, "method": method}
+
+
+def measure_peak_extra(fn: Callable[[], Any]) -> dict[str, Any]:
+    """Peak memory growth above the current level during one cold call to `fn`."""
+    _release_free_memory()
+    out = None
+    if sys.platform.startswith("linux"):
+        out = _peak_linux(fn)
+    elif sys.platform == "darwin":
+        out = _peak_darwin(fn)
+    return out if out is not None else _peak_sampled(fn)
+
+
+def worker_rss(plan: dict[str, Any]) -> dict[str, Any]:
+    """Measure one case in a fresh process on inputs loaded from disk.
+
+    Inputs are loaded rather than built so that no freed temporaries sit in the allocator's
+    caches, where the kernel's allocations would reuse them invisibly. The call is cold: no
+    warmup, so the kernel's buffers are first-touch allocations for both builds.
+    """
+    ((_, cdef, nt),) = resolve_keys(plan["keys"])
+    fn = cdef.make(load_dataset(Path(plan["data"])), nt)
+    out = measure_peak_extra(fn)
+    out["core_sha256"] = sha256_file(_core_module_path())
+    return out
+
+
+def worker_main(mode: str, plan_path: Path | None, out_path: Path) -> int:
+    plan = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path else {}
+    if mode == "fingerprint":
+        result = worker_fingerprint()
+    elif mode == "timing":
+        result = worker_timing(plan)
+    elif mode == "rss":
+        result = worker_rss(plan)
+    elif mode == "rss-prepare":
+        save_dataset(prepare_dataset(plan["dataset"]), Path(plan["data"]))
+        result = {"core_sha256": sha256_file(_core_module_path())}
+    elif mode == "wide-hash":
+        indptr, indices, counts, _ = generate_wide_structure()
+        result = {"sha256": wide_structure_sha256(indptr, indices, counts), "nnz": int(indices.size)}
+    else:
+        msg = f"Unknown worker mode: {mode}"
+        raise ValueError(msg)
+    out_path.write_text(json.dumps(result), encoding="utf-8")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator side
+# ---------------------------------------------------------------------------
+
+
+class BenchmarkError(RuntimeError):
+    pass
+
+
+def run_worker(python: str, mode: str, plan: dict[str, Any] | None, tmpdir: Path) -> dict[str, Any]:
+    plan_path = tmpdir / f"plan_{time.monotonic_ns()}.json"
+    out_path = tmpdir / f"out_{time.monotonic_ns()}.json"
+    cmd = [python, str(SCRIPT_PATH), "--_worker", mode, "--_out", str(out_path)]
+    if plan is not None:
+        plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        cmd += ["--_plan", str(plan_path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, cwd=tempfile.gettempdir())
+    if proc.returncode != 0:
+        msg = f"Worker `{mode}` failed with {python} (exit {proc.returncode}):\n{proc.stderr[-4000:]}"
+        raise BenchmarkError(msg)
+    result = json.loads(out_path.read_text(encoding="utf-8"))
+    out_path.unlink()
+    if plan is not None:
+        plan_path.unlink()
+    return result
+
+
+def _detect_cpu_model() -> str:
+    try:
+        if sys.platform == "darwin":
             out = subprocess.check_output(
                 ["sysctl", "-n", "machdep.cpu.brand_string"], text=True, stderr=subprocess.DEVNULL
             )
             if out.strip():
                 return out.strip()
-        elif system == "Linux":
-            cpuinfo = Path("/proc/cpuinfo")
-            if cpuinfo.exists():
-                for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if line.lower().startswith("model name"):
-                        return line.split(":", 1)[1].strip()
-    except OSError:
+        elif sys.platform.startswith("linux"):
+            for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.lower().startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except (OSError, subprocess.SubprocessError):
         pass
     return platform.processor() or platform.machine()
 
 
-def _detect_git_rev() -> str:
-    try:
-        rev = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"], cwd=BENCH_DIR.parent, text=True, stderr=subprocess.DEVNULL
-        ).strip()
-        status = subprocess.check_output(
-            ["git", "status", "--porcelain", "--", "src", "CMakeLists.txt", "pyproject.toml"],
-            cwd=BENCH_DIR.parent,
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        return f"{rev}-dirty" if status else rev
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
-
-
-def _get_process_maxrss_mb() -> float:
-    maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    # macOS reports bytes; Linux reports KiB
-    if platform.system() == "Darwin":
-        return maxrss / (1024 * 1024)
-    return maxrss / 1024
-
-
-def collect_environment(build_info: str | None = None) -> dict[str, Any]:
-    phys_cores = psutil.cpu_count(logical=False) or 1
-    log_cores = psutil.cpu_count(logical=True) or phys_cores
-    env: dict[str, Any] = {
+def host_info() -> dict[str, Any]:
+    phys = psutil.cpu_count(logical=False) or 1
+    logical = psutil.cpu_count(logical=True) or phys
+    return {
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "cpu": _detect_cpu_model(),
-        "cores": f"{phys_cores} physical / {log_cores} logical",
-        "python": platform.python_version(),
-        "numpy": np.__version__,
-        "scipy": scipy.__version__,
-        "sparse_dot_topn": getattr(sparse_dot_topn, "__version__", "unknown"),
-        "openmp": bool(getattr(_core, "_has_openmp_support", False)),
-        "git_rev": _detect_git_rev(),
+        "cores": f"{phys} physical / {logical} logical",
+        "memory_gb": round(psutil.virtual_memory().total / 1024**3, 1),
+        "loadavg_start": [round(x, 2) for x in os.getloadavg()],
     }
-    if build_info:
-        env["build_info"] = build_info
-    return env
 
 
-def measure_case(
-    name: str, dataset: str, n_threads: int, fn: Callable[[], csr_matrix], warmup: int, repeats: int
-) -> CaseResult:
-    """Run warmup + timed repeats, plus a dedicated RSS-sampled pass."""
-    for _ in range(warmup):
-        res = fn()
-        del res
+def source_info(fp: dict[str, Any]) -> dict[str, Any]:
+    """Locate the source tree a build was installed from and its git state."""
+    info: dict[str, Any] = {"source": None, "git_rev": None, "git_dirty": None, "editable": False}
+    du = fp.get("direct_url") or {}
+    url = du.get("url", "")
+    info["editable"] = bool(du.get("dir_info", {}).get("editable", False))
+    if url.startswith("file://"):
+        src = Path(unquote(urlparse(url).path))
+        info["source"] = str(src)
+        try:
+            info["git_rev"] = subprocess.check_output(
+                ["git", "-C", str(src), "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
+            ).strip()
+            status = subprocess.check_output(
+                [
+                    "git",
+                    "-C",
+                    str(src),
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--",
+                    "src",
+                    "CMakeLists.txt",
+                    "pyproject.toml",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            info["git_dirty"] = bool(status)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    elif url:
+        info["source"] = url
+        info["git_rev"] = du.get("vcs_info", {}).get("commit_id")
+    return info
 
-    samples_ms: list[float] = []
-    output_nnz = 0
-    output_sum = 0.0
-    for i in range(repeats):
-        gc.collect()
-        t0 = time.perf_counter()
-        res = fn()
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        samples_ms.append(elapsed_ms)
-        if i == 0:
-            output_nnz = int(res.nnz)
-            output_sum = float(res.data.sum(dtype=np.float64)) if res.nnz else 0.0
-        del res
 
-    # Dedicated memory pass so the timing loop has zero sampler-thread interference
-    gc.collect()
-    proc = psutil.Process(os.getpid())
-    baseline_rss = proc.memory_info().rss
-    peak_rss = baseline_rss
-    stop_event = threading.Event()
+def check_builds(
+    builds: dict[str, dict[str, Any]], threads: list[int], allow_env_mismatch: bool
+) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    for role, b in builds.items():
+        fp, src = b["fingerprint"], b["source"]
+        if len(fp["core_files_in_lib"]) > 1:
+            warnings.append(
+                f"{role}: multiple extension modules in {Path(fp['core_file']).parent}: {fp['core_files_in_lib']} "
+                "(stale build artefacts were packaged; build from a clean worktree)"
+            )
+        if src["editable"]:
+            warnings.append(f"{role}: editable install; build from a clean worktree with a non-editable install")
+        if src["git_dirty"]:
+            warnings.append(f"{role}: source tree {src['source']} has uncommitted/untracked changes under src/")
+        if max(threads) > 1 and not fp["openmp"]:
+            errors.append(f"{role}: built without OpenMP but multi-threaded cases requested")
+    if len(builds) == 2:
+        base, cand = builds["baseline"]["fingerprint"], builds["candidate"]["fingerprint"]
+        if base["core_sha256"] == cand["core_sha256"]:
+            errors.append("baseline and candidate load the identical extension binary; nothing to compare")
+        for field in ("python_implementation", "python", "numpy", "scipy"):
+            if base[field] != cand[field]:
+                msg = f"environment mismatch: {field} {base[field]} (baseline) vs {cand[field]} (candidate)"
+                (warnings if allow_env_mismatch else errors).append(msg)
+        if base["openmp"] != cand["openmp"]:
+            errors.append("baseline and candidate differ in OpenMP support")
+    return errors, warnings
 
-    def _sampler() -> None:
-        nonlocal peak_rss
-        while not stop_event.is_set():
-            rss = proc.memory_info().rss
-            if rss > peak_rss:
-                peak_rss = rss
-            stop_event.wait(0.002)
 
-    thread = threading.Thread(target=_sampler, daemon=True)
-    thread.start()
-    try:
-        res = fn()
-        rss = proc.memory_info().rss
-        if rss > peak_rss:
-            peak_rss = rss
-        del res
-    finally:
-        stop_event.set()
-        thread.join()
+def _check_binary(info: dict[str, dict[str, Any]], role: str, res: dict[str, Any]) -> None:
+    if res["core_sha256"] != info[role]["fingerprint"]["core_sha256"]:
+        msg = f"{role}: extension binary changed during the run"
+        raise BenchmarkError(msg)
 
-    ordered = sorted(samples_ms)
-    q1 = float(np.percentile(ordered, 25))
-    q3 = float(np.percentile(ordered, 75))
-    return CaseResult(
-        name=name,
-        dataset=dataset,
-        n_threads=n_threads,
-        median_ms=float(statistics.median(ordered)),
-        min_ms=float(ordered[0]),
-        max_ms=float(ordered[-1]),
-        iqr_ms=q3 - q1,
-        peak_rss_mb=peak_rss / (1024 * 1024),
-        rss_delta_mb=max(peak_rss - baseline_rss, 0) / (1024 * 1024),
-        output_nnz=output_nnz,
-        output_sum=output_sum,
-        samples_ms=samples_ms,
+
+def run_benchmark(args: argparse.Namespace, builds: dict[str, str], tmpdir: Path) -> dict[str, Any]:
+    started = time.time()
+    host = host_info()
+
+    info: dict[str, dict[str, Any]] = {}
+    for role, python in builds.items():
+        fp = run_worker(python, "fingerprint", None, tmpdir)
+        info[role] = {"python_arg": python, "fingerprint": fp, "source": source_info(fp)}
+
+    threads = parse_threads(args.threads)
+    errors, warnings = check_builds(info, threads, args.allow_env_mismatch)
+    if errors:
+        raise BenchmarkError("Refusing to run:\n  - " + "\n  - ".join(errors))
+
+    datasets = list(DATASETS) if args.dataset == "all" else args.dataset.split(",")
+    cases = select_cases(datasets, threads, args.filter)
+    if not cases:
+        msg = "No cases selected"
+        raise BenchmarkError(msg)
+    keys = [k for k, _, _ in cases]
+    roles = list(builds)
+
+    timing: dict[str, dict[str, list[list[float]]]] = {k: {r: [] for r in roles} for k in keys}
+    outputs: dict[str, dict[str, Any]] = {k: {r: {"hashes": set()} for r in roles} for k in keys}
+    plan = {"keys": keys, "warmup": args.warmup, "repeats": args.repeats}
+    for rnd in range(args.rounds):
+        order = roles if rnd % 2 == 0 else roles[::-1]
+        for role in order:
+            t0 = time.perf_counter()
+            res = run_worker(builds[role], "timing", plan, tmpdir)
+            _check_binary(info, role, res)
+            for key, r in res["cases"].items():
+                timing[key][role].append(r["samples_ms"])
+                outputs[key][role]["hashes"].update(r["hashes"])
+                outputs[key][role]["nnz"] = r["nnz"]
+                outputs[key][role]["sum"] = r["sum"]
+            print(
+                f"[round {rnd + 1}/{args.rounds}] {role}: {time.perf_counter() - t0:.1f}s", file=sys.stderr, flush=True
+            )
+
+    rss: dict[str, dict[str, list[float]]] = {}
+    rss_method = None
+    if not args.no_rss:
+        inputs = {
+            (role, ds): tmpdir / f"{role}_{ds}"
+            for role in roles
+            for ds in dict.fromkeys(c.dataset for _, c, _ in cases)
+        }
+        for (role, ds), path in inputs.items():
+            run_worker(builds[role], "rss-prepare", {"dataset": ds, "data": str(path)}, tmpdir)
+        for i, (key, cdef, _) in enumerate(cases):
+            rss[key] = {r: [] for r in roles}
+            for rnd in range(args.rss_rounds):
+                order = roles if (i + rnd) % 2 == 0 else roles[::-1]
+                for role in order:
+                    plan = {"keys": [key], "data": str(inputs[role, cdef.dataset])}
+                    res = run_worker(builds[role], "rss", plan, tmpdir)
+                    _check_binary(info, role, res)
+                    rss[key][role].append(res["extra_mb"])
+                    rss_method = res["method"]
+            print(f"[rss {i + 1}/{len(keys)}] {key}", file=sys.stderr, flush=True)
+
+    host["loadavg_end"] = [round(x, 2) for x in os.getloadavg()]
+    return {
+        "schema": SCHEMA_VERSION,
+        "script": {
+            "path": str(SCRIPT_PATH),
+            "sha256": sha256_file(SCRIPT_PATH),
+            "git_blob": git_blob_sha1(SCRIPT_PATH),
+        },
+        "fixtures": FIXTURE_SHA256,
+        "wide": {
+            "seed": WIDE_SEED,
+            "n_docs": WIDE_N_DOCS,
+            "query_rows": WIDE_QUERY_ROWS,
+            "matmul_rows": WIDE_MATMUL_ROWS,
+            "structure_sha256": WIDE_STRUCTURE_SHA256,
+        },
+        "host": host,
+        "builds": info,
+        "build_info": args.build_info,
+        "settings": {
+            "mode": "ab" if len(builds) == 2 else "single",
+            "datasets": datasets,
+            "threads": threads,
+            "filter": args.filter,
+            "rounds": args.rounds,
+            "repeats": args.repeats,
+            "warmup": args.warmup,
+            "rss_rounds": 0 if args.no_rss else args.rss_rounds,
+            "rss_method": rss_method,
+            "threshold_pct": args.threshold,
+            "allow_output_change": args.allow_output_change,
+            "allow_env_mismatch": args.allow_env_mismatch,
+            "argv": sys.argv[1:],
+        },
+        "warnings": warnings,
+        "wall_time_s": round(time.time() - started, 1),
+        "raw": {
+            "keys": keys,
+            "timing": timing,
+            "outputs": {
+                k: {r: {**v, "hashes": sorted(v["hashes"])} for r, v in per.items()} for k, per in outputs.items()
+            },
+            "rss": rss,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Statistics
+# ---------------------------------------------------------------------------
+
+
+def _ratio_of_medians(b: np.ndarray, c: np.ndarray) -> float:
+    return float(np.median(c) / np.median(b) - 1.0)
+
+
+def bootstrap_ci(base: np.ndarray, cand: np.ndarray, seed: int) -> tuple[float, float]:
+    """95% CI of median(cand)/median(base) - 1 via a paired hierarchical bootstrap.
+
+    Rounds (adjacent baseline/candidate worker pairs) are resampled first, then repeats within
+    each selected round, so both between-process and within-process variance are reflected.
+    """
+    rng = np.random.default_rng([BOOTSTRAP_SEED, seed])
+    n_rounds, n_rep = base.shape
+    ridx = rng.integers(0, n_rounds, size=(N_BOOTSTRAP, n_rounds, 1))
+    b = base[ridx, rng.integers(0, n_rep, size=(N_BOOTSTRAP, n_rounds, n_rep))].reshape(N_BOOTSTRAP, -1)
+    c = cand[ridx, rng.integers(0, n_rep, size=(N_BOOTSTRAP, n_rounds, n_rep))].reshape(N_BOOTSTRAP, -1)
+    ratios = np.median(c, axis=1) / np.median(b, axis=1) - 1.0
+    lo, hi = np.percentile(ratios, [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def analyse(payload: dict[str, Any]) -> dict[str, Any]:
+    raw, settings = payload["raw"], payload["settings"]
+    thr = settings["threshold_pct"] / 100.0
+    ab = settings["mode"] == "ab"
+    timing_rows, rss_rows, output_issues = [], [], []
+
+    for i, key in enumerate(raw["keys"]):
+        t = raw["timing"][key]
+        if not ab:
+            s = np.concatenate([np.asarray(x) for x in t["baseline"]])
+            q1, q3 = np.percentile(s, [25, 75])
+            timing_rows.append(
+                {"key": key, "median_ms": float(np.median(s)), "min_ms": float(s.min()), "iqr_ms": float(q3 - q1)}
+            )
+        else:
+            base, cand = np.asarray(t["baseline"]), np.asarray(t["candidate"])
+            delta = _ratio_of_medians(base, cand)
+            lo, hi = bootstrap_ci(base, cand, i)
+            aa = _ratio_of_medians(base[0::2], base[1::2]) if base.shape[0] >= 2 else None
+            if hi < 0 and delta < -thr:
+                verdict = "IMPROVED"
+            elif lo > 0 and delta > thr:
+                verdict = "REGRESSED"
+            elif lo >= -thr and hi <= thr:
+                verdict = "NEUTRAL"
+            else:
+                verdict = "INCONCLUSIVE"
+            timing_rows.append(
+                {
+                    "key": key,
+                    "base_ms": float(np.median(base)),
+                    "cand_ms": float(np.median(cand)),
+                    "delta": delta,
+                    "ci": [lo, hi],
+                    "aa": aa,
+                    "noisy": aa is not None and abs(aa) > thr,
+                    "verdict": verdict,
+                }
+            )
+
+        outs = raw["outputs"][key]
+        for role, o in outs.items():
+            if len(o["hashes"]) > 1:
+                output_issues.append(
+                    {
+                        "key": key,
+                        "kind": "NONDETERMINISTIC",
+                        "detail": f"{role} produced {len(o['hashes'])} distinct outputs",
+                    }
+                )
+        if ab and outs["baseline"]["hashes"] != outs["candidate"]["hashes"]:
+            b, c = outs["baseline"], outs["candidate"]
+            output_issues.append(
+                {
+                    "key": key,
+                    "kind": "CHANGED",
+                    "detail": f"nnz {b['nnz']:,} -> {c['nnz']:,}, sum {b['sum']:.9g} -> {c['sum']:.9g}",
+                }
+            )
+
+        if key in raw["rss"]:
+            r = raw["rss"][key]
+            # reuse of already-resident free memory can only hide growth, so report the maximum
+            b_mb = float(np.max(r["baseline"]))
+            row: dict[str, Any] = {"key": key, "base_mb": b_mb, "base_min_mb": float(np.min(r["baseline"]))}
+            if ab:
+                c_mb = float(np.max(r["candidate"]))
+                c_min = float(np.min(r["candidate"]))
+                tol = max(thr * b_mb, RSS_ABS_TOLERANCE_MB)
+                # Allocator region jitter is per process, a real change shifts every process:
+                # require the ranges of both builds to be separated by more than the tolerance.
+                if c_min - b_mb > tol:
+                    verdict = "REGRESSED"
+                elif row["base_min_mb"] - c_mb > tol:
+                    verdict = "IMPROVED"
+                else:
+                    verdict = "NEUTRAL"
+                row |= {"cand_mb": c_mb, "cand_min_mb": c_min, "delta_mb": c_mb - b_mb, "verdict": verdict}
+            rss_rows.append(row)
+
+    validity = []
+    if settings["rounds"] < MIN_ROUNDS_FOR_PR:
+        validity.append(f"rounds={settings['rounds']} < {MIN_ROUNDS_FOR_PR}")
+    if settings["repeats"] < MIN_REPEATS_FOR_PR:
+        validity.append(f"repeats={settings['repeats']} < {MIN_REPEATS_FOR_PR}")
+    if settings["filter"] or sorted(settings["datasets"]) != sorted(DATASETS):
+        validity.append("not all cases were run")
+    if 1 not in settings["threads"] or max(settings["threads"]) < 2:
+        validity.append("single- and multi-threaded runs are both required")
+    if settings["rss_rounds"] < MIN_RSS_ROUNDS_FOR_PR:
+        validity.append(f"rss_rounds={settings['rss_rounds']} < {MIN_RSS_ROUNDS_FOR_PR}")
+    if settings["allow_output_change"] or settings["allow_env_mismatch"]:
+        validity.append("safety overrides used")
+    if payload["warnings"]:
+        validity.append("build provenance warnings")
+    if not ab:
+        validity.append("single-build run")
+
+    changed = any(x["kind"] == "CHANGED" for x in output_issues)
+    failed = (
+        any(r.get("verdict") == "REGRESSED" for r in timing_rows + rss_rows)
+        or any(x["kind"] == "NONDETERMINISTIC" for x in output_issues)
+        or (changed and not settings["allow_output_change"])
     )
+    return {"timing": timing_rows, "rss": rss_rows, "outputs": output_issues, "validity": validity, "failed": failed}
 
 
-def build_cases(datasets: set[str], threads: list[int]) -> list[tuple[str, str, int, Callable[[], csr_matrix]]]:
-    cases: list[tuple[str, str, int, Callable[[], csr_matrix]]] = []
-
-    if "word" in datasets:
-        M_f32 = load_tfidf_fixture("edgar_word_100k.npz", dtype=np.dtype(np.float32))
-        half = M_f32.shape[0] // 2
-        A_w = M_f32[:half].tocsr()
-        B_w = M_f32[half:].T.tocsr()
-        # Smaller slice for full sp_matmul to keep memory bounded on modest CI/agent runners
-        A_w_mm = M_f32[:25_000].tocsr()
-        B_w_mm = M_f32[half : half + 25_000].T.tocsr()
-
-        M_f64 = load_tfidf_fixture("edgar_word_100k.npz", dtype=np.dtype(np.float64))
-        A_w64 = M_f64[:half].tocsr()
-        B_w64 = M_f64[half:].T.tocsr()
-
-        for nt in threads:
-            cases.append(
-                (
-                    "word: topn=20 thr=0.0 f32",
-                    "edgar_word_100k",
-                    nt,
-                    lambda A=A_w, B=B_w, t=nt: sp_matmul_topn(A, B, top_n=20, threshold=0.0, n_threads=t),
-                )
-            )
-            cases.append(
-                (
-                    "word: topn=20 thr=None f32",
-                    "edgar_word_100k",
-                    nt,
-                    lambda A=A_w, B=B_w, t=nt: sp_matmul_topn(A, B, top_n=20, threshold=None, n_threads=t),
-                )
-            )
-            cases.append(
-                (
-                    "word: topn=20 thr=0.5 d=0.1 sort f32",
-                    "edgar_word_100k",
-                    nt,
-                    lambda A=A_w, B=B_w, t=nt: sp_matmul_topn(
-                        A, B, top_n=20, threshold=0.5, density=0.1, sort=True, n_threads=t
-                    ),
-                )
-            )
-            cases.append(
-                (
-                    "word: topn=100 thr=0.0 f32",
-                    "edgar_word_100k",
-                    nt,
-                    lambda A=A_w, B=B_w, t=nt: sp_matmul_topn(A, B, top_n=100, threshold=0.0, n_threads=t),
-                )
-            )
-            cases.append(
-                (
-                    "word: sp_matmul 25k f32",
-                    "edgar_word_100k",
-                    nt,
-                    lambda A=A_w_mm, B=B_w_mm, t=nt: sp_matmul(A, B, n_threads=t),
-                )
-            )
-
-        cases.append(
-            (
-                "word: topn=20 thr=0.0 f64",
-                "edgar_word_100k",
-                1,
-                lambda A=A_w64, B=B_w64: sp_matmul_topn(A, B, top_n=20, threshold=0.0, n_threads=1),
-            )
-        )
-
-    if "char3" in datasets:
-        M_c32 = load_tfidf_fixture("edgar_char3_40k.npz", dtype=np.dtype(np.float32))
-        half = M_c32.shape[0] // 2
-        A_c = M_c32[:half].tocsr()
-        B_c = M_c32[half:].T.tocsr()
-        A_c_mm = M_c32[:10_000].tocsr()
-        B_c_mm = M_c32[half : half + 10_000].T.tocsr()
-
-        # Precompute 4 chunked products for zip_sp_matmul_topn benchmark
-        chunk_size = half // 4
-        B_chunks = [M_c32[half + i * chunk_size : half + (i + 1) * chunk_size].T.tocsr() for i in range(4)]
-        zip_inputs = [sp_matmul_topn(A_c, Bc, top_n=20, threshold=0.0, sort=True, n_threads=1) for Bc in B_chunks]
-
-        for nt in threads:
-            cases.append(
-                (
-                    "char3: topn=20 thr=0.0 f32",
-                    "edgar_char3_40k",
-                    nt,
-                    lambda A=A_c, B=B_c, t=nt: sp_matmul_topn(A, B, top_n=20, threshold=0.0, n_threads=t),
-                )
-            )
-            cases.append(
-                (
-                    "char3: topn=20 thr=None f32",
-                    "edgar_char3_40k",
-                    nt,
-                    lambda A=A_c, B=B_c, t=nt: sp_matmul_topn(A, B, top_n=20, threshold=None, n_threads=t),
-                )
-            )
-            cases.append(
-                (
-                    "char3: topn=20 thr=0.5 d=0.1 sort f32",
-                    "edgar_char3_40k",
-                    nt,
-                    lambda A=A_c, B=B_c, t=nt: sp_matmul_topn(
-                        A, B, top_n=20, threshold=0.5, density=0.1, sort=True, n_threads=t
-                    ),
-                )
-            )
-            cases.append(
-                (
-                    "char3: topn=100 thr=0.0 f32",
-                    "edgar_char3_40k",
-                    nt,
-                    lambda A=A_c, B=B_c, t=nt: sp_matmul_topn(A, B, top_n=100, threshold=0.0, n_threads=t),
-                )
-            )
-            cases.append(
-                (
-                    "char3: sp_matmul 10k f32",
-                    "edgar_char3_40k",
-                    nt,
-                    lambda A=A_c_mm, B=B_c_mm, t=nt: sp_matmul(A, B, n_threads=t),
-                )
-            )
-
-        cases.append(
-            (
-                "char3: zip_sp_matmul_topn 4x5k f32",
-                "edgar_char3_40k",
-                1,
-                lambda mats=zip_inputs: zip_sp_matmul_topn(top_n=20, C_mats=mats),
-            )
-        )
-
-    return cases
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
 
 
-def format_environment_md(env: dict[str, Any], process_maxrss_mb: float | None = None) -> str:
-    lines = [
+def _pct(x: float | None) -> str:
+    return "n/a" if x is None else f"{x * 100:+.1f}%"
+
+
+def _split_key(key: str) -> tuple[str, str]:
+    name, nt = key.rsplit(" | t=", 1)
+    return name, nt
+
+
+def render_markdown(payload: dict[str, Any], analysis: dict[str, Any]) -> str:
+    s, host = payload["settings"], payload["host"]
+    ab = s["mode"] == "ab"
+    roles = ["baseline", "candidate"] if ab else ["baseline"]
+    out: list[str] = []
+
+    out.append("### Validity")
+    if analysis["validity"]:
+        out.append("**NOT VALID for PR submission:** " + "; ".join(analysis["validity"]))
+    else:
+        out.append("Valid configuration for PR submission.")
+    out.append("")
+
+    fp0 = payload["builds"]["baseline"]["fingerprint"]
+    out += [
         "### Environment",
-        f"- **OS:** {env['os']}",
-        f"- **CPU:** {env['cpu']} ({env['cores']})",
-        f"- **Python:** {env['python']} | **NumPy:** {env['numpy']} | **SciPy:** {env['scipy']}",
-        f"- **sparse_dot_topn:** {env['sparse_dot_topn']} | **OpenMP:** {env['openmp']} | **Git:** `{env['git_rev']}`",
+        f"- **OS:** {host['os']} | **CPU:** {host['cpu']} ({host['cores']}) | **RAM:** {host['memory_gb']} GB",
+        f"- **Load average (1/5/15 min):** start {host['loadavg_start']}, end {host.get('loadavg_end')}",
+        f"- **Python:** {fp0['python']} | **NumPy:** {fp0['numpy']} | **SciPy:** {fp0['scipy']}",
+        f"- **Benchmark script:** git blob `{payload['script']['git_blob']}` "
+        f"(compare with `git ls-tree master bench/run_benchmark.py`)",
+        f"- **Settings:** rounds={s['rounds']} (ABBA), repeats={s['repeats']}, warmup={s['warmup']}, "
+        f"threads={s['threads']}, threshold={s['threshold_pct']}%, RSS: {s['rss_method'] or 'skipped'}",
+        f"- **Wall time:** {payload['wall_time_s']} s",
     ]
-    if "build_info" in env:
-        lines.append(f"- **Build flags:** `{env['build_info']}`")
-    if process_maxrss_mb is not None:
-        lines.append(f"- **Process Peak RSS (`ru_maxrss`):** {process_maxrss_mb:.1f} MB")
-    return "\n".join(lines)
+    if payload.get("build_info"):
+        out.append(f"- **Build info:** `{payload['build_info']}`")
+    out.append("")
 
-
-def format_single_table(results: list[dict[str, Any]]) -> str:
-    header = (
-        "| Case | Threads | Median (ms) | Min (ms) | IQR (ms) | Peak RSS (MB) | Output NNZ |\n"
-        "| :--- | :---: | ---: | ---: | ---: | ---: | ---: |"
-    )
-    rows = [
-        header,
-        *(
-            f"| {r['name']} | {r['n_threads']} | {r['median_ms']:.1f} | {r['min_ms']:.1f} | "
-            f"{r['iqr_ms']:.1f} | {r['peak_rss_mb']:.1f} | {r['output_nnz']:,} |"
-            for r in results
-        ),
-    ]
-    return "\n".join(rows)
-
-
-def format_comparison_table(
-    baseline: dict[str, Any], branch: dict[str, Any], regression_threshold_pct: float
-) -> tuple[str, list[str], list[str]]:
-    base_map = {(r["name"], r["n_threads"]): r for r in baseline["results"]}
-    header = (
-        "| Case | Threads | Baseline (ms) | Branch (ms) | Time Delta | "
-        "Baseline RSS (MB) | Branch RSS (MB) | RSS Delta |\n"
-        "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-    )
-    rows = [header]
-    regressions: list[str] = []
-    mismatches: list[str] = []
-
-    for r in branch["results"]:
-        key = (r["name"], r["n_threads"])
-        b = base_map.get(key)
-        if b is None:
-            rows.append(
-                f"| {r['name']} | {r['n_threads']} | n/a | {r['median_ms']:.1f} | n/a | "
-                f"n/a | {r['peak_rss_mb']:.1f} | n/a |"
-            )
-            continue
-
-        time_delta_pct = ((r["median_ms"] - b["median_ms"]) / b["median_ms"]) * 100.0 if b["median_ms"] > 0 else 0.0
-        rss_delta_mb = r["peak_rss_mb"] - b["peak_rss_mb"]
-        rss_delta_pct = (rss_delta_mb / b["peak_rss_mb"]) * 100.0 if b["peak_rss_mb"] > 0 else 0.0
-
-        flag = ""
-        if time_delta_pct > regression_threshold_pct:
-            flag = " **[REGRESSION]**"
-            regressions.append(f"{r['name']} (t={r['n_threads']}): {time_delta_pct:+.2f}%")
-
-        if r["output_nnz"] != b["output_nnz"]:
-            mismatches.append(f"{r['name']} (t={r['n_threads']}): nnz {b['output_nnz']:,} -> {r['output_nnz']:,}")
-
-        rows.append(
-            f"| {r['name']} | {r['n_threads']} | {b['median_ms']:.1f} | {r['median_ms']:.1f} | "
-            f"{time_delta_pct:+.2f}%{flag} | {b['peak_rss_mb']:.1f} | {r['peak_rss_mb']:.1f} | "
-            f"{rss_delta_mb:+.1f} ({rss_delta_pct:+.1f}%) |"
+    out.append("| Build | Git rev | Source | Extension SHA-256 | OpenMP | Version |")
+    out.append("| :--- | :--- | :--- | :--- | :---: | :--- |")
+    for role in roles:
+        b = payload["builds"][role]
+        src, fp = b["source"], b["fingerprint"]
+        rev = (src["git_rev"] or "unknown")[:10] + ("-dirty" if src["git_dirty"] else "")
+        out.append(
+            f"| {role} | `{rev}` | `{src['source']}` | `{fp['core_sha256'][:16]}` | {fp['openmp']} | {fp['sparse_dot_topn']} |"
         )
+    out.append("")
 
-    return "\n".join(rows), regressions, mismatches
+    if payload["warnings"]:
+        out.append("**Warnings:**")
+        out += [f"- {w}" for w in payload["warnings"]]
+        out.append("")
+
+    out.append("### Wall-clock time")
+    if ab:
+        out.append(
+            "Medians over all rounds x repeats. Δ = candidate/baseline - 1 with a 95% paired bootstrap CI. "
+            "A/A = baseline odd vs even rounds (noise floor)."
+        )
+        out.append("")
+        out.append("| Case | Threads | Baseline (ms) | Candidate (ms) | Δ | 95% CI | A/A | Verdict |")
+        out.append("| :--- | :---: | ---: | ---: | ---: | :---: | ---: | :--- |")
+        for r in analysis["timing"]:
+            name, nt = _split_key(r["key"])
+            verdict = f"**{r['verdict']}**" if r["verdict"] in ("IMPROVED", "REGRESSED") else r["verdict"]
+            aa = _pct(r["aa"]) + (" ⚠" if r["noisy"] else "")
+            out.append(
+                f"| {name} | {nt} | {r['base_ms']:.1f} | {r['cand_ms']:.1f} | {_pct(r['delta'])} | "
+                f"[{_pct(r['ci'][0])}, {_pct(r['ci'][1])}] | {aa} | {verdict} |"
+            )
+        counts: dict[str, int] = {}
+        for r in analysis["timing"]:
+            counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
+        out.append("")
+        out.append("**Summary:** " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())))
+        n_noisy = sum(r["noisy"] for r in analysis["timing"])
+        if n_noisy:
+            out.append(
+                f"\n⚠ A/A noise exceeds the {s['threshold_pct']}% threshold on {n_noisy} case(s); "
+                "the machine is too noisy for reliable verdicts on those cases."
+            )
+    else:
+        out.append("| Case | Threads | Median (ms) | Min (ms) | IQR (ms) |")
+        out.append("| :--- | :---: | ---: | ---: | ---: |")
+        for r in analysis["timing"]:
+            name, nt = _split_key(r["key"])
+            out.append(f"| {name} | {nt} | {r['median_ms']:.1f} | {r['min_ms']:.1f} | {r['iqr_ms']:.1f} |")
+    out.append("")
+
+    if analysis["rss"]:
+        out.append("### Peak memory growth during one cold call")
+        out.append(
+            f"Maximum (min-max range) over {s['rss_rounds']} fresh processes per build; method: {s['rss_method']}. "
+            f"A verdict requires the ranges of both builds to be separated by > max({s['threshold_pct']}%, "
+            f"{RSS_ABS_TOLERANCE_MB:g} MB)."
+        )
+        out.append("")
+        if ab:
+            out.append("| Case | Threads | Baseline (MB) | Candidate (MB) | Δ max (MB) | Verdict |")
+            out.append("| :--- | :---: | ---: | ---: | ---: | :--- |")
+            for r in analysis["rss"]:
+                name, nt = _split_key(r["key"])
+                verdict = f"**{r['verdict']}**" if r["verdict"] != "NEUTRAL" else r["verdict"]
+                base = f"{r['base_mb']:.1f} ({r['base_min_mb']:.1f}-{r['base_mb']:.1f})"
+                cand = f"{r['cand_mb']:.1f} ({r['cand_min_mb']:.1f}-{r['cand_mb']:.1f})"
+                out.append(f"| {name} | {nt} | {base} | {cand} | {r['delta_mb']:+.1f} | {verdict} |")
+        else:
+            out.append("| Case | Threads | Peak growth (MB) |")
+            out.append("| :--- | :---: | ---: |")
+            for r in analysis["rss"]:
+                name, nt = _split_key(r["key"])
+                out.append(f"| {name} | {nt} | {r['base_mb']:.1f} |")
+        out.append("")
+
+    out.append("### Output parity")
+    if not analysis["outputs"]:
+        out.append(
+            "All outputs bit-identical between builds and across rounds (SHA-256 of data, indices, indptr)."
+            if ab
+            else "All outputs deterministic across rounds."
+        )
+    else:
+        for x in analysis["outputs"]:
+            out.append(f"- **{x['kind']}** {x['key']}: {x['detail']}")
+        if any(x["kind"] == "CHANGED" for x in analysis["outputs"]):
+            out.append(
+                "\nOutputs differ between builds. This must be explained and accepted in the linked issue"
+                + (" (overridden with --allow-output-change)." if s["allow_output_change"] else ".")
+            )
+    out.append("")
+    out.append(f"**Result:** {'FAIL' if analysis['failed'] else 'PASS'}")
+    return "\n".join(out)
 
 
-def parse_threads(raw: str | None, has_openmp: bool) -> list[int]:
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def parse_threads(raw: str | None) -> list[int]:
     if raw is None:
-        if not has_openmp:
-            return [1]
         phys = psutil.cpu_count(logical=False) or 1
-        mt = min(4, max(phys, 1))
-        return [1] if mt == 1 else [1, mt]
-
+        return [1] if phys == 1 else [1, min(4, phys)]
     parsed = sorted({int(x.strip()) for x in raw.split(",") if x.strip()})
-    if any(t < 1 for t in parsed):
+    if not parsed or any(t < 1 for t in parsed):
         msg = f"Thread counts must be >= 1, got {parsed}"
         raise ValueError(msg)
-    if not has_openmp and any(t > 1 for t in parsed):
-        print("WARNING: sparse_dot_topn was compiled without OpenMP; skipping n_threads > 1.", file=sys.stderr)
-        parsed = [1]
     return parsed
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run offline real-world TF-IDF benchmarks for sparse_dot_topn.")
+    parser = argparse.ArgumentParser(description="Interleaved A/B benchmark for sparse_dot_topn builds.")
+    parser.add_argument("--baseline", metavar="PYTHON", help="Interpreter of the environment with the master build.")
+    parser.add_argument("--candidate", metavar="PYTHON", help="Interpreter of the environment with the branch build.")
     parser.add_argument(
-        "--dataset", choices=["all", "word", "char3"], default="all", help="Fixture set to benchmark (default: all)."
+        "--python", metavar="PYTHON", default=None, help="Single-build mode: interpreter to benchmark (no verdicts)."
     )
     parser.add_argument(
-        "--threads",
-        type=str,
-        default=None,
-        help="Comma-separated thread counts (default: 1 and min(4, physical_cores) when OpenMP is enabled).",
+        "--dataset", default="all", help=f"'all' or comma-separated subset of {', '.join(DATASETS)} (default: all)."
     )
-    parser.add_argument("--warmup", type=int, default=1, help="Warmup runs per case (default: 1).")
-    parser.add_argument("--repeats", type=int, default=5, help="Timed repeats per case (default: 5).")
-    parser.add_argument("--quick", action="store_true", help="Shorthand for --warmup 1 --repeats 3.")
-    parser.add_argument("--json", type=Path, default=None, help="Write JSON results to this path.")
+    parser.add_argument("--threads", default=None, help="Comma-separated thread counts (default: 1 and min(4, cores)).")
+    parser.add_argument("--filter", default=None, help="Regex on case keys to run a subset (not valid for PRs).")
+    parser.add_argument("--rounds", type=int, default=MIN_ROUNDS_FOR_PR, help="Worker rounds per build (default: 6).")
     parser.add_argument(
-        "--compare", type=Path, default=None, help="Compare this run against a baseline JSON produced by --json."
+        "--repeats", type=int, default=MIN_REPEATS_FOR_PR, help="Timed repeats per case per round (default: 5)."
     )
+    parser.add_argument("--warmup", type=int, default=1, help="Warmup calls per case per round (default: 1).")
+    parser.add_argument("--quick", action="store_true", help="--rounds 2 --repeats 3 (not valid for PRs).")
+    parser.add_argument("--no-rss", action="store_true", help="Skip peak RSS measurement (not valid for PRs).")
     parser.add_argument(
-        "--compare-only",
-        nargs=2,
-        metavar=("BASELINE_JSON", "BRANCH_JSON"),
-        type=Path,
-        default=None,
-        help="Compare two existing JSON result files without running benchmarks.",
+        "--rss-rounds",
+        type=int,
+        default=MIN_RSS_ROUNDS_FOR_PR,
+        help="Fresh-process RSS runs per case per build (default: 3).",
     )
     parser.add_argument(
+        "--threshold",
         "--regression-threshold",
         type=float,
         default=3.0,
-        help="Flag median wall-time regressions exceeding this percentage (default: 3.0).",
+        help="Material change threshold in percent for verdicts (default: 3.0).",
     )
     parser.add_argument(
-        "--build-info",
-        type=str,
-        default=None,
-        help="Optional compiler/CMake build flags string to record in the environment header.",
+        "--allow-output-change", action="store_true", help="Do not fail when outputs differ between builds."
     )
+    parser.add_argument(
+        "--allow-env-mismatch", action="store_true", help="Allow differing Python/NumPy/SciPy versions."
+    )
+    parser.add_argument("--build-info", default=None, help="Compiler/CMake flags string to record in the report.")
+    parser.add_argument("--json", type=Path, default=None, help="Write the full report (raw data included) here.")
+    parser.add_argument("--report", type=Path, default=None, help="Re-render a saved --json report and exit.")
+    parser.add_argument("--_worker", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--_plan", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--_out", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    if args.compare_only is not None:
-        base_path, branch_path = args.compare_only
-        baseline = json.loads(base_path.read_text(encoding="utf-8"))
-        branch = json.loads(branch_path.read_text(encoding="utf-8"))
-        print(format_environment_md(branch["environment"], branch.get("process_maxrss_mb")))
-        print()
-        table, regressions, mismatches = format_comparison_table(baseline, branch, args.regression_threshold)
-        print("### Baseline vs. Branch")
-        print(table)
-        if mismatches:
-            print("\n**WARNING: Output NNZ mismatch detected:**")
-            for item in mismatches:
-                print(f"- {item}")
-        if regressions:
-            print(f"\n**Regressions (> {args.regression_threshold:.1f}%):**")
-            for item in regressions:
-                print(f"- {item}")
-        return 1 if (regressions or mismatches) else 0
+    if args._worker:
+        return worker_main(args._worker, args._plan, args._out)
 
-    warmup = 1 if args.quick else args.warmup
-    repeats = 3 if args.quick else args.repeats
+    if args.report is not None:
+        payload = json.loads(args.report.read_text(encoding="utf-8"))
+        analysis = analyse(payload)
+        if payload.get("analysis") and payload["analysis"] != json.loads(json.dumps(analysis)):
+            if payload.get("script", {}).get("git_blob") != git_blob_sha1(SCRIPT_PATH):
+                reason = "the report was produced by a different version of this script"
+            else:
+                reason = "the stored analysis was edited or does not match the raw data"
+            print(f"WARNING: verdicts below are recomputed; {reason}.\n")
+        print(render_markdown(payload, analysis))
+        return 1 if analysis["failed"] else 0
 
-    env = collect_environment(build_info=args.build_info)
-    threads = parse_threads(args.threads, env["openmp"])
-    datasets = {"word", "char3"} if args.dataset == "all" else {args.dataset}
+    if args.quick:
+        args.rounds, args.repeats = 2, 3
+    if (args.baseline is None) != (args.candidate is None):
+        parser.error("--baseline and --candidate must be given together")
+    if args.baseline is not None:
+        builds = {"baseline": args.baseline, "candidate": args.candidate}
+    else:
+        builds = {"baseline": args.python or sys.executable}
 
-    cases = build_cases(datasets=datasets, threads=threads)
-    results: list[dict[str, Any]] = []
-    for name, dataset, nt, fn in cases:
-        print(f"Running: {name} (n_threads={nt})...", file=sys.stderr, flush=True)
-        res = measure_case(name=name, dataset=dataset, n_threads=nt, fn=fn, warmup=warmup, repeats=repeats)
-        results.append(asdict(res))
-
-    payload = {
-        "environment": env,
-        "warmup": warmup,
-        "repeats": repeats,
-        "fixtures": FIXTURE_SHA256,
-        "process_maxrss_mb": _get_process_maxrss_mb(),
-        "results": results,
-    }
-
+    try:
+        with tempfile.TemporaryDirectory(prefix="sdtn_bench_") as tmp:
+            payload = run_benchmark(args, builds, Path(tmp))
+    except BenchmarkError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    analysis = analyse(payload)
+    payload["analysis"] = analysis
     if args.json is not None:
         args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-
-    print(format_environment_md(env, payload["process_maxrss_mb"]))
-    print()
-
-    if args.compare is not None:
-        baseline = json.loads(args.compare.read_text(encoding="utf-8"))
-        table, regressions, mismatches = format_comparison_table(baseline, payload, args.regression_threshold)
-        print("### Baseline vs. Branch")
-        print(table)
-        if mismatches:
-            print("\n**WARNING: Output NNZ mismatch detected:**")
-            for item in mismatches:
-                print(f"- {item}")
-        if regressions:
-            print(f"\n**Regressions (> {args.regression_threshold:.1f}%):**")
-            for item in regressions:
-                print(f"- {item}")
-        return 1 if (regressions or mismatches) else 0
-
-    print("### Benchmark Results")
-    print(format_single_table(results))
-    return 0
+        args.json.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
+    print(render_markdown(payload, analysis))
+    return 1 if analysis["failed"] else 0
 
 
 if __name__ == "__main__":
