@@ -56,7 +56,7 @@ for name in master branch; do
       -C build-dir=/tmp/sdtn-build-$name /tmp/sdtn-$name
 done
 
-# Interleaved A/B run using master's script (takes roughly 20-30 minutes)
+# Interleaved A/B run using master's script (takes roughly 5 minutes)
 /tmp/venv-master/bin/python /tmp/sdtn-master/bench/run_benchmark.py \
     --baseline /tmp/venv-master/bin/python --candidate /tmp/venv-branch/bin/python \
     --threads 1,4 --build-info "<compiler version & CMAKE_ARGS>" --json bench_ab.json

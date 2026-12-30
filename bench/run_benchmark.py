@@ -37,6 +37,8 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -50,7 +52,7 @@ if TYPE_CHECKING:
 
     from scipy.sparse import csr_matrix
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCRIPT_PATH = Path(__file__).resolve()
 BENCH_DIR = SCRIPT_PATH.parent
 DATA_DIR = BENCH_DIR / "data"
@@ -68,8 +70,13 @@ FIXTURE_SHA256: dict[str, str] = {
 # stable across NumPy versions; the resulting structure is pinned below.
 WIDE_SEED = 20240611
 WIDE_N_DOCS = 4_000_000
-WIDE_QUERY_ROWS = 500
+WIDE_QUERY_ROWS = 100
 WIDE_MATMUL_ROWS = 32
+# Query rows (A) are sized for ~0.2 s single-threaded calls; B keeps its full column count,
+# so accumulator sizes and cache behaviour match the full fixtures.
+WORD_QUERY_ROWS = 10_000
+CHAR3_QUERY_ROWS = 4_000
+CHAR3_MATMUL_ROWS = 5_000
 WIDE_STRUCTURE_SHA256 = "7779e63c27d2e294e4dab39e1e2e0fd765581383e517b2c1bc044747bd23fdaa"
 
 MIN_ROUNDS_FOR_PR = 6
@@ -231,24 +238,20 @@ def prepare_dataset(name: str) -> dict[str, Any]:
         m64 = load_tfidf_fixture("edgar_word_100k.npz", np.dtype(np.float64))
         half = m32.shape[0] // 2
         return {
-            "A": m32[:half].tocsr(),
+            "A": m32[:WORD_QUERY_ROWS].tocsr(),
             "B": m32[half:].T.tocsr(),
-            "A64": m64[:half].tocsr(),
+            "A64": m64[:WORD_QUERY_ROWS].tocsr(),
             "B64": m64[half:].T.tocsr(),
-            # smaller slice for full sp_matmul to keep memory bounded on modest machines
-            "A_mm": m32[:25_000].tocsr(),
+            # fewer columns for full sp_matmul to keep the dense-ish output bounded
             "B_mm": m32[half : half + 25_000].T.tocsr(),
         }
     if name == "char3":
         m32 = load_tfidf_fixture("edgar_char3_40k.npz", np.dtype(np.float32))
-        m64 = load_tfidf_fixture("edgar_char3_40k.npz", np.dtype(np.float64))
         half = m32.shape[0] // 2
         d = {
-            "A": m32[:half].tocsr(),
+            "A": m32[:CHAR3_QUERY_ROWS].tocsr(),
             "B": m32[half:].T.tocsr(),
-            "A64": m64[:half].tocsr(),
-            "B64": m64[half:].T.tocsr(),
-            "A_mm": m32[:10_000].tocsr(),
+            "A_mm": m32[:CHAR3_MATMUL_ROWS].tocsr(),
             "B_mm": m32[half : half + 10_000].T.tocsr(),
         }
         d["Ai64"] = _with_int64_indices(d["A"])
@@ -257,9 +260,10 @@ def prepare_dataset(name: str) -> dict[str, Any]:
         from sparse_dot_topn import sp_matmul_topn  # noqa: PLC0415
 
         chunk = half // 4
+        A_zip = m32[:half].tocsr()
         d["C_zip"] = [
             sp_matmul_topn(
-                d["A"],
+                A_zip,
                 m32[half + i * chunk : half + (i + 1) * chunk].T.tocsr(),
                 top_n=20,
                 threshold=0.0,
@@ -281,7 +285,7 @@ def prepare_dataset(name: str) -> dict[str, Any]:
 
 
 def save_dataset(d: dict[str, Any], directory: Path) -> None:
-    """Store prepared inputs so RSS workers can load them without allocator-cached temporaries."""
+    """Store prepared inputs once per build; workers load them without building temporaries."""
     directory.mkdir(parents=True, exist_ok=True)
     index: dict[str, dict[str, Any]] = {}
     for name, value in d.items():
@@ -360,7 +364,6 @@ def case_defs() -> list[CaseDef]:
     for ds in ("word", "char3"):
         defs += [
             CaseDef(f"{ds}: topn=20 thr=0.0 f32", ds, True, _topn("A", "B", top_n=20, threshold=0.0)),
-            CaseDef(f"{ds}: topn=20 thr=None f32", ds, True, _topn("A", "B", top_n=20, threshold=None)),
             CaseDef(
                 f"{ds}: topn=20 thr=0.5 d=0.1 sort f32",
                 ds,
@@ -368,18 +371,19 @@ def case_defs() -> list[CaseDef]:
                 _topn("A", "B", top_n=20, threshold=0.5, density=0.1, sort=True),
             ),
             CaseDef(f"{ds}: topn=100 thr=0.0 f32", ds, True, _topn("A", "B", top_n=100, threshold=0.0)),
-            CaseDef(f"{ds}: topn=20 thr=0.0 f64", ds, True, _topn("A64", "B64", top_n=20, threshold=0.0)),
         ]
+    # threshold=None does the same work as 0.0 on non-negative TF-IDF data, so it is not a separate case
     defs += [
+        CaseDef("word: topn=20 thr=0.0 f64", "word", True, _topn("A64", "B64", top_n=20, threshold=0.0)),
         CaseDef(
             "char3: topn=20 thr=0.0 f32 idx64",
             "char3",
             True,
             _topn("Ai64", "Bi64", top_n=20, threshold=0.0, idx_dtype=np.int64),
         ),
-        CaseDef("word: sp_matmul 25k f32", "word", True, _matmul("A_mm", "B_mm")),
-        CaseDef("char3: sp_matmul 10k f32", "char3", True, _matmul("A_mm", "B_mm")),
-        CaseDef("char3: zip_sp_matmul_topn 4x5k f32", "char3", False, _zip),
+        CaseDef("word: sp_matmul 10k x 25k f32", "word", True, _matmul("A", "B_mm")),
+        CaseDef("char3: sp_matmul 5k x 10k f32", "char3", True, _matmul("A_mm", "B_mm")),
+        CaseDef("char3: zip_sp_matmul_topn 4x 20k x 5k f32", "char3", False, _zip),
         CaseDef(
             f"wide: topn=10 thr=0.0 f32 ({WIDE_QUERY_ROWS} rows)",
             "wide",
@@ -469,13 +473,9 @@ def worker_fingerprint() -> dict[str, Any]:
     }
 
 
-def _prepare(cases: list[tuple[str, CaseDef, int]]) -> dict[str, dict[str, Any]]:
-    return {ds: prepare_dataset(ds) for ds in dict.fromkeys(c.dataset for _, c, _ in cases)}
-
-
 def worker_timing(plan: dict[str, Any]) -> dict[str, Any]:
     cases = resolve_keys(plan["keys"])
-    data = _prepare(cases)
+    data = {ds: load_dataset(Path(path)) for ds, path in plan["data"].items()}
     results: dict[str, Any] = {}
     for key, cdef, nt in cases:
         fn = cdef.make(data[cdef.dataset], nt)
@@ -631,7 +631,7 @@ def worker_main(mode: str, plan_path: Path | None, out_path: Path) -> int:
         result = worker_timing(plan)
     elif mode == "rss":
         result = worker_rss(plan)
-    elif mode == "rss-prepare":
+    elif mode == "prepare":
         save_dataset(prepare_dataset(plan["dataset"]), Path(plan["data"]))
         result = {"core_sha256": sha256_file(_core_module_path())}
     elif mode == "wide-hash":
@@ -656,8 +656,9 @@ class BenchmarkError(RuntimeError):
 def run_worker(
     python: str, mode: str, plan: dict[str, Any] | None, tmpdir: Path, env: dict[str, str] | None = None
 ) -> dict[str, Any]:
-    plan_path = tmpdir / f"plan_{time.monotonic_ns()}.json"
-    out_path = tmpdir / f"out_{time.monotonic_ns()}.json"
+    token = uuid.uuid4().hex
+    plan_path = tmpdir / f"plan_{token}.json"
+    out_path = tmpdir / f"out_{token}.json"
     cmd = [python, str(SCRIPT_PATH), "--_worker", mode, "--_out", str(out_path)]
     if plan is not None:
         plan_path.write_text(json.dumps(plan), encoding="utf-8")
@@ -784,6 +785,13 @@ def _check_binary(info: dict[str, dict[str, Any]], role: str, res: dict[str, Any
         raise BenchmarkError(msg)
 
 
+def parallel_workers() -> int:
+    """Concurrency for untimed workers (input preparation and memory), bounded by cores and RAM."""
+    cores = psutil.cpu_count(logical=False) or 1
+    avail_gb = psutil.virtual_memory().available / 2**30
+    return max(1, min(4, cores // 2, int(avail_gb // 3)))
+
+
 def run_benchmark(args: argparse.Namespace, builds: dict[str, str], tmpdir: Path) -> dict[str, Any]:
     started = time.time()
     host = host_info()
@@ -805,14 +813,33 @@ def run_benchmark(args: argparse.Namespace, builds: dict[str, str], tmpdir: Path
         raise BenchmarkError(msg)
     keys = [k for k, _, _ in cases]
     roles = list(builds)
+    n_parallel = parallel_workers()
+
+    # Inputs are built once per build (C_zip depends on the build) and loaded by every worker.
+    inputs = {
+        (role, ds): tmpdir / f"{role}_{ds}" for role in roles for ds in dict.fromkeys(c.dataset for _, c, _ in cases)
+    }
+    with ThreadPoolExecutor(n_parallel) as pool:
+        jobs = [
+            pool.submit(run_worker, builds[role], "prepare", {"dataset": ds, "data": str(path)}, tmpdir)
+            for (role, ds), path in inputs.items()
+        ]
+        for (role, _), job in zip(inputs, jobs):
+            _check_binary(info, role, job.result())
+    print(f"[prepare] {len(inputs)} input sets", file=sys.stderr, flush=True)
 
     timing: dict[str, dict[str, list[list[float]]]] = {k: {r: [] for r in roles} for k in keys}
     outputs: dict[str, dict[str, Any]] = {k: {r: {"hashes": set()} for r in roles} for k in keys}
-    plan = {"keys": keys, "warmup": args.warmup, "repeats": args.repeats}
     for rnd in range(args.rounds):
         order = roles if rnd % 2 == 0 else roles[::-1]
         for role in order:
             t0 = time.perf_counter()
+            plan = {
+                "keys": keys,
+                "warmup": args.warmup,
+                "repeats": args.repeats,
+                "data": {ds: str(path) for (r, ds), path in inputs.items() if r == role},
+            }
             res = run_worker(builds[role], "timing", plan, tmpdir)
             _check_binary(info, role, res)
             for key, r in res["cases"].items():
@@ -827,26 +854,29 @@ def run_benchmark(args: argparse.Namespace, builds: dict[str, str], tmpdir: Path
     rss: dict[str, dict[str, list[float]]] = {}
     rss_method = None
     if not args.no_rss:
-        inputs = {
-            (role, ds): tmpdir / f"{role}_{ds}"
-            for role in roles
-            for ds in dict.fromkeys(c.dataset for _, c, _ in cases)
-        }
-        for (role, ds), path in inputs.items():
-            run_worker(builds[role], "rss-prepare", {"dataset": ds, "data": str(path)}, tmpdir)
-        for i, (key, cdef, _) in enumerate(cases):
-            rss[key] = {r: [] for r in roles}
-            for rnd in range(args.rss_rounds):
-                order = roles if (i + rnd) % 2 == 0 else roles[::-1]
-                for role in order:
-                    plan = {"keys": [key], "data": str(inputs[role, cdef.dataset])}
-                    res = run_worker(builds[role], "rss", plan, tmpdir, env=RSS_WORKER_ENV)
-                    _check_binary(info, role, res)
-                    rss[key][role].append(res["extra_mb"])
-                    rss_method = f"{res['method']}, allocator: " + " ".join(
-                        f"{k}={v}" for k, v in RSS_WORKER_ENV.items()
-                    )
-            print(f"[rss {i + 1}/{len(keys)}] {key}", file=sys.stderr, flush=True)
+        # Each process measures only its own peak, so memory workers can run concurrently.
+        rss_jobs = [
+            (key, role, {"keys": [key], "data": str(inputs[role, cdef.dataset])})
+            for rnd in range(args.rss_rounds)
+            for i, (key, cdef, _) in enumerate(cases)
+            for role in (roles if (i + rnd) % 2 == 0 else roles[::-1])
+        ]
+        rss = {k: {r: [] for r in roles} for k in keys}
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(n_parallel) as pool:
+            futures = [
+                pool.submit(run_worker, builds[role], "rss", plan, tmpdir, RSS_WORKER_ENV) for _, role, plan in rss_jobs
+            ]
+            for (key, role, _), future in zip(rss_jobs, futures):
+                res = future.result()
+                _check_binary(info, role, res)
+                rss[key][role].append(res["extra_mb"])
+                rss_method = f"{res['method']}, allocator: " + " ".join(f"{k}={v}" for k, v in RSS_WORKER_ENV.items())
+        print(
+            f"[rss] {len(rss_jobs)} processes, {n_parallel} parallel: {time.perf_counter() - t0:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
 
     host["loadavg_end"] = [round(x, 2) for x in os.getloadavg()]
     return {
